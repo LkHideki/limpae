@@ -183,10 +183,16 @@ pub async fn scan_trash(app: AppHandle, state: State<'_, Shared>) -> Result<Scan
     .await
 }
 
+/// Decimal megabytes from the UI to bytes, within the bounds the settings allow.
+pub(crate) fn large_min_bytes(min_mb: u64) -> u64 {
+    use limpa_core::settings::{LARGE_FILE_MB_MAX, LARGE_FILE_MB_MIN};
+    min_mb.clamp(u64::from(LARGE_FILE_MB_MIN), u64::from(LARGE_FILE_MB_MAX)) * 1_000_000
+}
+
 #[tauri::command]
 pub async fn scan_large(app: AppHandle, state: State<'_, Shared>, min_mb: u64) -> Result<ScanResult, String> {
     // Decimal megabytes, matching how Finder and the UI display sizes.
-    let min_bytes = min_mb.clamp(10, 100_000) * 1_000_000;
+    let min_bytes = large_min_bytes(min_mb);
     run_scan(app, &state, "large", move |st, p| {
         let groups = core_scan_large(&st.home, min_bytes, p);
         store(st, Task::Large, groups, p)

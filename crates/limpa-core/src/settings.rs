@@ -57,7 +57,14 @@ pub struct Settings {
     pub last_smart_care: Option<u64>,
     /// UI language: "en" (default), "pt" (Brazilian Portuguese) or "id" (Bahasa Indonesia).
     pub language: String,
+    /// Files: a file counts as large from this many (decimal) megabytes, [`LARGE_FILE_MB_MIN`]–[`LARGE_FILE_MB_MAX`].
+    pub large_file_mb: u32,
 }
+
+/// Bounds of [`Settings::large_file_mb`] (10 MB to 100 GB): below 10 MB the list would hold most of the home folder.
+pub const LARGE_FILE_MB_MIN: u32 = 10;
+pub const LARGE_FILE_MB_MAX: u32 = 100_000;
+pub const LARGE_FILE_MB_DEFAULT: u32 = 500;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -71,6 +78,7 @@ impl Default for Settings {
             permanent_delete: false,
             last_smart_care: None,
             language: "en".into(),
+            large_file_mb: LARGE_FILE_MB_DEFAULT,
         }
     }
 }
@@ -138,6 +146,7 @@ impl Settings {
         if !["en", "pt", "id"].contains(&self.language.as_str()) {
             self.language = "en".into();
         }
+        self.large_file_mb = self.large_file_mb.clamp(LARGE_FILE_MB_MIN, LARGE_FILE_MB_MAX);
         self
     }
 
@@ -228,6 +237,23 @@ mod tests {
         assert_eq!(Settings::load(&p), Settings::default());
         fs::write(&p, br#"{"language":"xx"}"#).unwrap();
         assert_eq!(Settings::load(&p).language, "en");
+    }
+
+    #[test]
+    fn large_file_size_is_kept_within_bounds() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("settings.json");
+        assert_eq!(Settings::default().large_file_mb, LARGE_FILE_MB_DEFAULT);
+        fs::write(&p, br#"{"largeFileMb":70}"#).unwrap();
+        assert_eq!(Settings::load(&p).large_file_mb, 70);
+        fs::write(&p, br#"{"largeFileMb":1}"#).unwrap();
+        assert_eq!(Settings::load(&p).large_file_mb, LARGE_FILE_MB_MIN);
+        fs::write(&p, br#"{"largeFileMb":4000000000}"#).unwrap();
+        assert_eq!(Settings::load(&p).large_file_mb, LARGE_FILE_MB_MAX);
+        // A value of the wrong type falls back to the default without touching the other fields.
+        fs::write(&p, br#"{"largeFileMb":"big","language":"pt"}"#).unwrap();
+        let s = Settings::load(&p);
+        assert_eq!((s.large_file_mb, s.language.as_str()), (LARGE_FILE_MB_DEFAULT, "pt"));
     }
 
     #[test]

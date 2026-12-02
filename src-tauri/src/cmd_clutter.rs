@@ -121,7 +121,7 @@ pub async fn scan_large_at(
     min_mb: u64,
 ) -> Result<ScanResult, String> {
     // Decimal megabytes, matching `scan_large`.
-    let min_bytes = min_mb.clamp(10, 100_000) * 1_000_000;
+    let min_bytes = crate::commands::large_min_bytes(min_mb);
     run_scan(app, &state, "large", move |st, p| {
         let root = resolve(st, location)?;
         let groups = clutter::large_old_indexed(&root, min_bytes, p);

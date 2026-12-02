@@ -9,13 +9,81 @@ import { icon, groupIcon } from '../art.js';
 import { api } from '../api.js';
 import { store, selectedSize, pruneResult, bump, countItems } from '../store.js';
 import { bytesParts, fmtBytes, fmtNum, plural } from '../format.js';
-import { confirmDialog, confirmRestart, failuresSheet, stage, chipRow, checkbox, segmented, managerBar } from '../ui.js';
+import { confirmDialog, confirmRestart, failuresSheet, stage, checkbox, segmented, managerBar } from '../ui.js';
 import { outcomesToFailures, realFailures, stopDock } from '../actions.js';
 import { attachMenu, selectMenuButton } from '../menus.js';
 import { quickLook, quickLookRow } from '../quicklook.js';
 import { openSettings, reopenButton } from '../fda.js';
 
 const OPTIONS = [{ value: 50, label: '50 MB' }, { value: 100, label: '100 MB' }, { value: 500, label: '500 MB' }, { value: 1000, label: '1 GB' }];
+// Same bounds as the backend (settings::LARGE_FILE_MB_MIN/MAX); decimal megabytes, like Finder.
+const MIN_MB = 10, MAX_MB = 100000;
+
+// The large-file threshold the user chose (Settings), or the default until the settings are loaded.
+const largeMb = () => (store.settings && Number.isFinite(store.settings.largeFileMb) ? store.settings.largeFileMb : store.largeMb);
+
+async function saveLargeMb(mb) {
+  store.largeMb = mb;
+  if (!store.settings) return;
+  const prev = store.settings;
+  store.settings = { ...prev, largeFileMb: mb };
+  try { await api.saveSettings(store.settings); } catch (e) { store.settings = prev; }
+}
+
+const amountFmt = lazyIntl('NumberFormat', { maximumFractionDigits: 3, useGrouping: false });
+// "1,5" or "1.5" → 1.5; anything else that is not a plain positive number → NaN.
+const parseAmount = (txt) => {
+  const v = String(txt).trim().replace(',', '.');
+  return /^\d+(\.\d+)?$/.test(v) ? Number(v) : NaN;
+};
+
+// Preset chips plus "Other…", which opens a field for any size from 10 MB to 100 GB (MB or GB). A valid value is saved
+// as typed (Enter or leaving the field); an invalid one is flagged and never replaces the last valid size.
+function sizeChooser() {
+  let cur = largeMb();
+  const isPreset = (v) => OPTIONS.some((o) => o.value === v);
+  const wrap = h('div', { class: 'fl-size' });
+  const chips = h('div', { class: 'chips', role: 'group', 'aria-label': t('Tamanho mínimo') });
+  const unit = cur >= 1000 && cur % 100 === 0 ? 'GB' : 'MB';
+  const field = h('input', { class: 'fl-size-in', type: 'text', inputmode: 'decimal', autocomplete: 'off', spellcheck: 'false', 'aria-label': t('Tamanho mínimo personalizado'), 'aria-describedby': 'fl-size-hint' });
+  let u = unit;
+  const units = segmented([{ value: 'MB', label: 'MB' }, { value: 'GB', label: 'GB' }], u, (v) => { u = v; commit(false); }, t('Unidade'));
+  const hint = h('p', { class: 'fl-size-hint', id: 'fl-size-hint', 'aria-live': 'polite' });
+  const custom = h('div', { class: 'fl-size-custom', hidden: isPreset(cur) }, field, units);
+  const showValue = () => { field.value = u === 'GB' ? amountFmt.format(cur / 1000) : String(cur); };
+  const hintText = () => t('Entre {min} e {max}.', { min: fmtBytes(MIN_MB * 1e6), max: fmtBytes(MAX_MB * 1e6) });
+  // A preset chip is pressed when it is the size in use; "Other" when the size is a custom one, and then it shows it.
+  const paint = () => {
+    btns.forEach((b, i) => b.setAttribute('aria-pressed', String(i < OPTIONS.length ? OPTIONS[i].value === cur : !isPreset(cur))));
+    other.textContent = isPreset(cur) ? t('Outro…') : fmtBytes(cur * 1e6);
+  };
+  // final: Enter / blur. Typing only validates, so a half-typed number never flashes an error.
+  function commit(final) {
+    const amount = parseAmount(field.value);
+    const mb = Math.round(amount * (u === 'GB' ? 1000 : 1));
+    const ok = Number.isFinite(amount) && mb >= MIN_MB && mb <= MAX_MB;
+    field.setAttribute('aria-invalid', String(!ok && (final || field.value !== '')));
+    hint.classList.toggle('bad', !ok && (final || field.value !== ''));
+    hint.textContent = hintText();
+    if (!ok) { if (final && field.value === '') showValue(); return; }
+    if (mb !== cur) { cur = mb; saveLargeMb(mb); }
+    paint();
+  }
+  field.addEventListener('input', () => commit(false));
+  field.addEventListener('change', () => commit(true));
+  field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); field.select(); } });
+  const btns = OPTIONS.map((o) => h('button', { class: 'chip', type: 'button', onClick: () => { custom.hidden = true; if (o.value !== cur) { cur = o.value; saveLargeMb(cur); } paint(); } }, o.label));
+  const other = h('button', { class: 'chip', type: 'button', 'aria-expanded': 'false', onClick: () => {
+    custom.hidden = false; other.setAttribute('aria-expanded', 'true');
+    showValue(); hint.textContent = hintText(); paint(); field.focus(); field.select();
+  } }, t('Outro…'));
+  btns.push(other);
+  chips.append(...btns);
+  if (!custom.hidden) { other.setAttribute('aria-expanded', 'true'); showValue(); hint.textContent = hintText(); }
+  paint();
+  wrap.append(chips, custom, hint);
+  return wrap;
+}
 const CHUNK = 60;
 const SETS_CHUNK = 40;
 const REMOVE_BATCH = 100;
@@ -187,7 +255,7 @@ export function enter(ctx) {
   // Sweep hands over the Downloads duplicates ("review" phase): opens the manager with only that category, with nothing
   // checked. "Back" returns to Sweep.
   if (store.filesFrom && F.phase === 'review' && (!S.res || S.res.fromRef !== store.filesFrom)) {
-    S.res = { large: null, dups: store.filesFrom, sim: null, dl: null, icloud: null, loc: 0, locName: 'Downloads', minMb: store.largeMb, full: false, largeRef: null, ownsStore: false, fromRef: store.filesFrom, fromSmart: true };
+    S.res = { large: null, dups: store.filesFrom, sim: null, dl: null, icloud: null, loc: 0, locName: 'Downloads', minMb: largeMb(), full: false, largeRef: null, ownsStore: false, fromRef: store.filesFrom, fromSmart: true };
     S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map(); S.cat = 'dups'; S.q = ''; S.show = 'all';
   }
   // Back goes to Sweep only when the manager was entered from it in this visit; a handed-over result reopened from
@@ -227,7 +295,7 @@ export function enter(ctx) {
         h('label', { class: 'fl-lab' }, t('Local')),
         h('div', { class: 'fl-select-wrap' }, fi('disk', 18), select, fi('down', 15)),
         h('label', { class: 'fl-lab' }, t('Arquivos grandes a partir de')),
-        chipRow(OPTIONS, store.largeMb, (v) => { store.largeMb = v; })),
+        sizeChooser()),
       S.res ? h('div', { class: 'row-actions', style: 'margin-top:18px' }, h('button', { class: 'btn sm', type: 'button', onClick: () => { F.phase = S.res.full ? 'results' : 'review'; render(); } }, t('Voltar aos resultados'))) : null);
     ctx.setDock({ label: t('Analisar'), mod: 'files', onClick: scan });
     if (!S.locs) {
@@ -237,7 +305,7 @@ export function enter(ctx) {
 
   // ---------- Scan ----------
   async function scan() {
-    const loc = S.loc, mb = store.largeMb;
+    const loc = S.loc, mb = largeMb();
     const home = loc === 0;
     const steps = [
       { k: 'large', task: 'large', label: t('Arquivos grandes e antigos'), run: () => api.largeAt(loc, mb) },
