@@ -428,8 +428,14 @@ fn remove_agents(st: &AppState, ids: &[u64]) -> RemoveResult {
     let resolved = lock(&st.registry).resolve_task(TASK_AGENTS, ids);
     let mut by_id: HashMap<u64, OutcomeDto> = HashMap::new();
     let mut ready = Vec::new();
+    let excluded = lock(&st.settings).excluded_for_removal();
     for (id, item) in resolved.items {
-        match validate_agent(st, &item) {
+        // The removal checks (Guard, file identity, ignore list) run before the agent is stopped, so an agent the
+        // removal would refuse is never left stopped with its plist still in place.
+        let refused = limpa_core::remove::preflight(std::slice::from_ref(&item), &st.guard, false, &excluded)
+            .pop()
+            .and_then(|plan| plan.error);
+        match refused.map_or_else(|| validate_agent(st, &item), Err) {
             Ok(label) => {
                 // Stop it first so it does not keep running (or restart) after its plist is gone.
                 let stopped = perf::bootout(&SystemRunner, perf::current_uid(), &label);

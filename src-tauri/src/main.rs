@@ -16,9 +16,24 @@ mod tray;
 
 use std::sync::Arc;
 
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::plugin::TauriPlugin;
+use tauri::{Manager, RunEvent, Runtime, WindowEvent};
 
 use state::AppState;
+
+/// The bundled UI only: `tauri://localhost` on macOS, `http(s)://tauri.localhost` elsewhere. Nothing in the UI links
+/// out, so any other navigation means foreign content would gain the whole command set.
+fn allowed_navigation(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        _ => false,
+    }
+}
+
+fn navigation_guard<R: Runtime>() -> TauriPlugin<R> {
+    tauri::plugin::Builder::new("navigation-guard").on_navigation(|_, url| allowed_navigation(url)).build()
+}
 
 fn main() {
     let state = match AppState::new() {
@@ -30,6 +45,7 @@ fn main() {
     };
 
     let app = tauri::Builder::default()
+        .plugin(navigation_guard())
         .manage(Arc::new(state))
         .manage(tray::TrayState::default())
         .manage(lifecycle::Lifecycle::default())
@@ -140,4 +156,19 @@ fn main() {
         RunEvent::ExitRequested { code: None, api, .. } if tray::menu_bar_enabled(app) => api.prevent_exit(),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_navigation;
+
+    #[test]
+    fn only_the_bundled_ui_may_load() {
+        for ok in ["tauri://localhost/", "tauri://localhost/index.html#nav=apps", "https://tauri.localhost/x"] {
+            assert!(allowed_navigation(&ok.parse().unwrap()), "{ok}");
+        }
+        for bad in ["https://example.com/", "tauri://evil/", "file:///etc/passwd", "data:text/html,x", "about:blank"] {
+            assert!(!allowed_navigation(&bad.parse().unwrap()), "{bad}");
+        }
+    }
 }

@@ -497,10 +497,11 @@ pub fn list_ignored(state: State<'_, Shared>) -> Vec<String> {
 pub async fn ignore_folder(state: State<'_, Shared>, prompt: String) -> Result<Option<Vec<String>>, String> {
     let st = Arc::clone(state.inner());
     blocking(move || {
-        let esc = prompt.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!("POSIX path of (choose folder with prompt \"{esc}\")");
+        // The prompt reaches AppleScript through argv, never inside the script text.
+        let prompt: String = prompt.chars().filter(|c| !c.is_control()).take(200).collect();
         let out = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
+            .args(["-e", "on run argv", "-e", "POSIX path of (choose folder with prompt (item 1 of argv))"])
+            .args(["-e", "end run", "--", &prompt])
             .output()
             .map_err(|e| format!("Não foi possível abrir o seletor de pastas: {e}"))?;
         if !out.status.success() {
