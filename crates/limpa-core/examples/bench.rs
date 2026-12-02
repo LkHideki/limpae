@@ -51,7 +51,7 @@ fn main() {
             "files" | "files-separate" => {
                 use limpa_core::clutter;
                 let g = if name == "files" {
-                    let (mut g, _) = clutter::large_old_indexed(&home, 50_000_000, &p);
+                    let mut g = clutter::large_old_indexed(&home, 50_000_000, &p);
                     g.extend(clutter::duplicates_indexed(&home, 100_000, &p));
                     g.extend(clutter::similar_images_indexed(&home, &p));
                     g

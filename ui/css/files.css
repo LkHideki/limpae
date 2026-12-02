@@ -21,7 +21,6 @@
 .fl-results { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .fl-bar { align-self: stretch; display: flex; align-items: center; justify-content: space-between; height: 34px; flex: none; }
 .fl-where-tag { font-size: 12.5px; font-weight: 600; color: var(--text-3); padding: 0 4px; }
-.fl-bar-r { display: flex; align-items: center; gap: 10px; }
 .fl-title { margin-top: 8px; font-size: 30px; font-weight: 300; letter-spacing: -.015em; line-height: 1.15; max-width: 640px; }
 .fl-sub { margin-top: 6px; font-size: 15px; max-width: 520px; }
 .fl-all { margin-top: 18px; flex: none; }
@@ -159,69 +158,3 @@
 .fl-size-hint { font-size: 12px; color: var(--text-3); min-height: 16px; }
 .fl-size-hint:empty { display: none; }
 .fl-size-hint.bad { color: #ffb3b3; }
-
-/* ============ Size distribution ============ */
-/* Text inks meet WCAG AAA (7:1) on the card surface; marks carry the series colors (files-dist.js), text never does. */
-.dz { --dz-ink: var(--text); --dz-ink-2: rgba(235, 242, 255, .84); --dz-grid: rgba(255, 255, 255, .08); --dz-axis: rgba(255, 255, 255, .22);
-  flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.dz .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.dz-scroll { flex: 1; min-height: 0; overflow: auto; margin: 0 -12px; padding: 0 12px 8px; }
-.dz-head { max-width: 860px; margin: 0 auto; text-align: center; }
-.dz-title { margin: 8px auto 0; }
-.dz-sub { margin: 8px auto 0; max-width: 640px; font-size: 14.5px; line-height: 1.5; color: var(--dz-ink-2); }
-.dz-sub strong { color: var(--dz-ink); font-weight: 600; }
-.dz-tools { max-width: 860px; margin: 18px auto 12px; display: flex; justify-content: flex-end; }
-.dz-card { max-width: 860px; margin: 0 auto; padding: 18px 20px 16px; border-radius: var(--r-l); text-align: left;
-  background: linear-gradient(160deg, rgba(255, 255, 255, .1), rgba(255, 255, 255, .04)); border: 1px solid rgba(255, 255, 255, .13); }
-.dz-card + .dz-large, .dz-large + .dz-row, .dz-card + .dz-row { margin-top: 14px; }
-.dz-card-h h3 { font-size: 15px; font-weight: 600; color: var(--dz-ink); }
-.dz-card-h p { margin-top: 3px; font-size: 12.5px; line-height: 1.45; color: var(--dz-ink-2); }
-.dz-body { margin-top: 12px; }
-.dz-row { max-width: 860px; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(250px, 1fr); gap: 14px; }
-.dz-row .dz-card { margin: 0; max-width: none; min-width: 0; }
-@media (max-width: 1080px) { .dz-row { grid-template-columns: minmax(0, 1fr); } }
-.dz-legend { display: flex; gap: 18px; font-size: 12.5px; font-weight: 600; color: var(--dz-ink-2); }
-.dz-legend span { display: inline-flex; align-items: center; gap: 7px; }
-.dz-sw { width: 10px; height: 10px; border-radius: 3px; }
-.dz-plot { position: relative; margin-top: 6px; }
-.dz-svg { display: block; overflow: visible; }
-.dz-svg:focus-visible { outline: 2px solid var(--teal); outline-offset: 4px; border-radius: 8px; }
-.dz-grid { stroke: var(--dz-grid); stroke-width: 1; shape-rendering: crispEdges; }
-.dz-base, .dz-edge { stroke: var(--dz-axis); stroke-width: 1; shape-rendering: crispEdges; }
-.dz-tick { fill: var(--dz-ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
-.dz-val { fill: var(--dz-ink); font-size: 11.5px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.dz-mark { stroke: rgba(255, 255, 255, .55); stroke-width: 1; shape-rendering: crispEdges; }
-.dz-mark-t { fill: var(--dz-ink); font-size: 11.5px; font-weight: 600; }
-.dz-hl { fill: rgba(255, 255, 255, .06); transition: opacity .15s; pointer-events: none; }
-.dz-hit { fill: transparent; cursor: default; outline: none; }
-.dz-hit:focus-visible { stroke: var(--teal); stroke-width: 2; rx: 8; }
-.dz-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-.dz-area { opacity: .1; }
-.dz-dot { stroke: #1a2c4b; stroke-width: 2; pointer-events: none; }
-.dz-cross { stroke: rgba(255, 255, 255, .35); stroke-width: 1; shape-rendering: crispEdges; pointer-events: none; }
-.dz-tip { position: absolute; z-index: 2; min-width: 150px; padding: 9px 11px; border-radius: 12px; pointer-events: none;
-  background: rgba(10, 22, 46, .96); border: 1px solid rgba(255, 255, 255, .16); box-shadow: 0 14px 30px -12px rgba(0, 0, 0, .7); font-size: 12px; }
-.dz-tip-t { display: block; margin-bottom: 5px; font-size: 12px; font-weight: 600; color: var(--dz-ink-2); }
-.dz-tip-r { display: flex; align-items: center; gap: 8px; line-height: 1.6; color: var(--dz-ink-2); white-space: nowrap; }
-.dz-tip-r strong { color: var(--dz-ink); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.dz-key { width: 12px; height: 2px; border-radius: 1px; flex: none; }
-/* Card surface (not the accent fill) so its text keeps the 7:1 contrast; the accent is the icon chip. */
-.dz-large { max-width: 860px; margin: 0 auto; display: flex; align-items: center; gap: 14px; padding: 14px 18px; border-radius: var(--r-l); text-align: left;
-  background: linear-gradient(160deg, rgba(255, 255, 255, .1), rgba(255, 255, 255, .04)); border: 1px solid rgba(255, 255, 255, .13); }
-.dz-large > div { flex: 1; min-width: 0; }
-.dz-large-ic { width: 38px; height: 38px; border-radius: 12px; flex: none; display: grid; place-items: center; color: #fff;
-  background: radial-gradient(90% 70% at 30% 15%, rgba(255, 255, 255, .45), transparent 60%), linear-gradient(150deg, var(--m1), var(--m2)); box-shadow: inset 0 -2px 4px rgba(0, 0, 0, .18); }
-.dz-large b { display: block; font-size: 14px; font-weight: 600; color: var(--dz-ink); }
-.dz-large span { display: block; margin-top: 2px; font-size: 13px; color: var(--dz-ink-2); font-variant-numeric: tabular-nums; }
-.dz-large .btn { flex: none; }
-.dz-stats dl { margin-top: 10px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 16px; }
-.dz-stats dl div { padding: 7px 0; border-bottom: 1px solid var(--dz-grid); min-width: 0; }
-.dz-stats dt { font-size: 11.5px; color: var(--dz-ink-2); }
-.dz-stats dd { margin-top: 1px; font-size: 15px; font-weight: 600; color: var(--dz-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.dz-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.dz-table th, .dz-table td { padding: 7px 8px; text-align: left; border-bottom: 1px solid var(--dz-grid); color: var(--dz-ink); }
-.dz-table thead th { font-size: 11.5px; font-weight: 600; color: var(--dz-ink-2); }
-.dz-table tbody th { font-weight: 600; }
-.dz-table .num { text-align: right; }
-.dz-note { max-width: 860px; margin: 14px auto 0; font-size: 12px; line-height: 1.5; color: var(--dz-ink-2); text-align: left; }
-@media (prefers-reduced-motion: reduce) { .dz-hl { transition: none; } }

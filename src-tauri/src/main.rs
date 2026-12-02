@@ -110,7 +110,6 @@ fn main() {
             cmd_clutter::scan_similar,
             cmd_clutter::scan_downloads,
             cmd_clutter::scan_large_at,
-            cmd_clutter::files_distribution,
             cmd_clutter::thumb,
             cmd_apps::apps_overview,
             cmd_apps::app_meta,

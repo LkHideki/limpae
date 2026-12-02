@@ -34,8 +34,6 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     pub settings_path: PathBuf,
     pub lens: Mutex<LensState>,
-    /// File-size distribution of the last Files analysis (Large and old step); `None` before one finishes.
-    pub distribution: Mutex<Option<limpa_core::sizestats::Distribution>>,
 }
 
 impl AppState {
@@ -62,7 +60,6 @@ impl AppState {
             icons: Mutex::default(),
             active: Mutex::default(),
             lens: Mutex::default(),
-            distribution: Mutex::default(),
         }
     }
 }

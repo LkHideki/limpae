@@ -12,6 +12,7 @@ import { fitBubbles } from '../pack.js';
 import { createReview, openMenu } from './review.js';
 import { lensQuickLook, quickLookRow } from '../quicklook.js';
 import { createSun } from './lens-sun.js';
+import { distributionView } from './dist.js';
 
 // How many bubbles the map shows at most; the rest becomes "Other items". In small areas the map shows fewer.
 const TOP_MAX = 13, TOP_MIN = 6, TOP_TRY = [13, 12, 11, 10, 9, 8, 7, 6];
@@ -19,10 +20,13 @@ const GAP = 10, PAD = 8, R_MIN = 46, R_MAX = 120, F_GOOD = 0.66;
 const LIST_CHUNK = 250;
 
 // Session state: survives module switch (the map stays in the backend until the next scan).
-const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun' };
+const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun', dist: null };
 
 // The views of the map, in toggle order. A new view = one entry here + its draw function in `drawView`.
-const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', label: () => t('Bolhas') }];
+const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', label: () => t('Bolhas') }, { value: 'dist', label: () => t('Distribuição') }];
+// The distribution comes from the same scan; without it (nothing measured) the option is not offered.
+const hasDist = () => !!(S.dist && S.dist.files > 0);
+const viewsNow = () => VIEWS.filter((v) => v.value !== 'dist' || hasDist());
 
 const reducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -133,7 +137,7 @@ function midCut(name, cap) {
 export function enter(ctx) {
   let st = null, cancelled = false, navToken = 0;
   let rows = new Map(), bubs = new Map(), cbs = new Map(), restIds = new Set(), sun = null;
-  let selLabel = null, reviewBtn = null, menuBtn = null;
+  let selLabel = null, reviewBtn = null, menuBtn = null, distOff = [];
   let shell = null, layoutInfo = null;
   if (!['map', 'review', 'done'].includes(S.phase) || (S.phase === 'map' && !S.cur) || (S.phase === 'review' && !S.review)) S.phase = 'idle';
 
@@ -155,8 +159,9 @@ export function enter(ctx) {
   function dropShell() {
     if (shell && shell.ro) shell.ro.disconnect();
     shell = null; layoutInfo = null;
-    dropSun();
+    dropSun(); dropDist();
   }
+  function dropDist() { distOff.splice(0).forEach((f) => f()); }
   function dropSun() { if (sun) sun.destroy(); sun = null; }
 
   // ---------- selection ----------
@@ -245,6 +250,7 @@ export function enter(ctx) {
     cancelled = false;
     S.phase = 'scanning';
     S.hasMap = false;
+    S.dist = null; // belongs to the scan that is about to replace the tree
     play('start');
     ctx.setBusy(true);
     st.busy(true);
@@ -259,15 +265,17 @@ export function enter(ctx) {
       if (!cancelled) {
         const root = S.roots[S.rootIdx];
         S.root = r.root; S.vol = { total: r.volumeTotal, used: r.volumeUsed, name: root.name, isVolume: !!root.isVolume };
-        S.cache = new Map([[r.root.id, r.root]]); S.kids = new Map(); S.sel = new Set(); S.hist = []; S.pos = -1; S.cur = null; S.icons = new Map();
+        S.cache = new Map([[r.root.id, r.root]]); S.kids = new Map(); S.dist = null; S.sel = new Set(); S.hist = []; S.pos = -1; S.cur = null; S.icons = new Map();
         ok = true;
       }
     } catch (e) { if (!cancelled) play('error'); /* the toast's 'err' is gated on focus, while 'error' is a result cue that also reaches a background window (the two duck each other) */ }
     ctx.setBusy(false);
     if (!ctx.alive) return;
     if (ok) {
-      const loaded = await load(S.root.id, true);
+      const [loaded, dist] = await Promise.all([load(S.root.id, true), api.lensDistribution().catch(() => null)]);
       if (!ctx.alive) return;
+      S.dist = dist;
+      if (S.view === 'dist' && !hasDist()) S.view = 'sun';
       S.phase = loaded ? 'map' : 'idle';
       S.hasMap = loaded;
       if (loaded) play('found');
@@ -321,7 +329,7 @@ export function enter(ctx) {
     if (kb && sun) sun.focusFirst();
     return true;
   }
-  const activeLayer = () => (S.view === 'sun' ? shell.sunHost : shell.layer);
+  const activeLayer = () => (S.view === 'sun' ? shell.sunHost : shell.layer);  // only used by the two map views
   function leave(dir, fromEl) {
     const layer = activeLayer();
     if (reducedMotion()) return Promise.resolve();
@@ -545,13 +553,24 @@ export function enter(ctx) {
   // Draws the chosen view of the current folder. The bubble layer and the ring host share the enter/leave classes.
   function drawMap(dir) {
     for (const l of [shell.layer, shell.sunHost]) { l.classList.remove('leave-in', 'leave-out', 'enter-in', 'enter-out', 'still'); l.style.transformOrigin = ''; }
-    const isSun = S.view === 'sun';
+    const isSun = S.view === 'sun', isDist = S.view === 'dist';
+    shell.body.classList.toggle('dist', isDist);
+    shell.mapEl.hidden = isDist; shell.distHost.hidden = !isDist;
+    if (isDist) { dropSun(); drawDist(); return; }
+    dropDist();
     shell.layer.hidden = isSun; shell.sunHost.hidden = !isSun;
     shell.layer.setAttribute('aria-hidden', String(isSun));
     bubs = new Map();
     dropSun();
     if (isSun) { drawSun(dir); return; }
     drawBubbles(dir);
+  }
+
+  // The distribution is built once per visit to the view; it does not depend on the current folder.
+  function drawDist() {
+    if (shell.distHost.firstChild) return;
+    shell.empty.hidden = true;
+    mount(shell.distHost, distributionView({ dist: S.dist, onCleanup: (f) => distOff.push(f) }));
   }
 
   function drawSun(dir) {
@@ -623,38 +642,41 @@ export function enter(ctx) {
     const sunHost = h('div', { class: 'sun-host', hidden: S.view !== 'sun' });
     const empty = h('div', { class: 'map-empty', hidden: true }, t('Nada para mostrar aqui.'));
     const mapEl = h('div', { class: 'lens-map' }, layer, sunHost, empty);
+    const distHost = h('div', { class: 'dist-host', hidden: true });
     mapEl.addEventListener('dblclick', (e) => { if (e.target === mapEl) goUp(); });
 
     const backBtn = h('button', { class: 'nav-arrow', type: 'button', 'aria-label': t('Voltar'), title: t('Voltar') + ' (⌘[)', onClick: goBack }, icon('back', 16));
     const fwdBtn = h('button', { class: 'nav-arrow fwd', type: 'button', 'aria-label': t('Avançar'), title: t('Avançar') + ' (⌘])', onClick: goFwd }, icon('back', 16));
     const crumbs = h('nav', { class: 'crumbs', 'aria-label': t('Caminho') });
-    const viewSeg = segmented(VIEWS.map((v) => ({ value: v.value, label: v.label() })), S.view, (v) => { S.view = v; if (shell && S.cur) { drawMap('in'); drawList(); } }, t('Visualização do mapa'));
+    const viewSeg = segmented(viewsNow().map((v) => ({ value: v.value, label: v.label() })), S.view, (v) => { S.view = v; if (shell && S.cur) { shell.distHost.replaceChildren(); drawMap('in'); drawList(); } }, t('Visualização do mapa'));
     viewSeg.classList.add('lens-views');
     const nav = h('div', { class: 'lens-nav' }, backBtn, fwdBtn, crumbs, viewSeg);
 
     selLabel = h('div', { class: 'lens-sel', 'aria-live': 'polite' });
     reviewBtn = h('button', { class: 'btn primary lens-review', type: 'button', disabled: true, onClick: review }, t('Revisar e Remover'));
 
+    const body = h('div', { class: 'lens-body' },
+      h('aside', { class: 'lens-left' }, volCard, listCard),
+      h('div', { class: 'lens-right' }, nav, mapEl, distHost));
     const el = h('section', { class: 'lens', dataset: { mod: 'lens' }, 'aria-label': t('Mapa do Disco'), tabindex: '-1' },
       h('div', { class: 'lens-top' }, h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (await confirmRestart('lens')) { S.phase = 'idle'; S.hasMap = true; st = null; render(); } } }, icon('back', 14), t('Recomeçar'))),
-      h('div', { class: 'lens-body' },
-        h('aside', { class: 'lens-left' }, volCard, listCard),
-        h('div', { class: 'lens-right' }, nav, mapEl)),
+      body,
       h('div', { class: 'lens-foot' }, selLabel, reviewBtn));
     el.addEventListener('keydown', (e) => {
       const tg = e.target;
-      if (tg instanceof HTMLInputElement || tg instanceof HTMLTextAreaElement) return;
+      if (tg instanceof HTMLInputElement || tg instanceof HTMLTextAreaElement || S.view === 'dist') return;
       if (e.key === 'Backspace' || (e.metaKey && e.key === 'ArrowUp')) { e.preventDefault(); goUp(); }
       else if (e.metaKey && e.key === '[') { e.preventDefault(); goBack(); }
       else if (e.metaKey && e.key === ']') { e.preventDefault(); goFwd(); }
     });
     el.addEventListener('click', (e) => { if (e.target.closest('button, [role="button"], .ln-row, .cb, a, input')) return; el.focus({ preventScroll: true }); });
-    shell = { el, layer, sunHost, mapEl, empty, listEl, headIc, headT, crumbs, backBtn, fwdBtn, size: [0, 0], ro: null };
+    shell = { el, body, layer, sunHost, mapEl, distHost, empty, listEl, headIc, headT, crumbs, backBtn, fwdBtn, size: [0, 0], ro: null };
     mount(ctx.root, el);
 
     // The drawing depends on the map size: redraws (without animation) when the window changes.
     let raf = 0;
     shell.ro = new ResizeObserver(() => {
+      if (S.view === 'dist') return; // the charts follow their own width
       const w = mapEl.clientWidth, hh = mapEl.clientHeight;
       if (Math.abs(w - shell.size[0]) < 2 && Math.abs(hh - shell.size[1]) < 2) return;
       cancelAnimationFrame(raf);

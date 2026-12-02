@@ -90,7 +90,6 @@ export const api = {
   similar: (location) => call('scan_similar', { location }),
   downloads: () => call('scan_downloads'),
   largeAt: (location, minMb) => call('scan_large_at', { location, minMb }),
-  filesDistribution: () => call('files_distribution'),
   thumb: (id) => call('thumb', { id }, { quiet: true }),
   appsOverview: () => call('apps_overview'),
   appMeta: () => call('app_meta', undefined, { quiet: true }),

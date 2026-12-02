@@ -1,11 +1,10 @@
-// Files › size distribution: how the analyzed files and the space they take spread over file sizes.
-// Every number comes computed from the backend (sizestats.rs); this module only lays it out and draws it.
+// Disk Map › size distribution: how the scanned files and the space they take spread over file sizes.
+// Every number comes computed from the backend (sizestats.rs, fed by the Disk Map scan); this module only lays it out and draws it.
 // Charts follow one axis per chart, thin marks with 2px surface gaps, text in text inks (never the series color), a
 // legend for the two series, hover and keyboard tooltips, and a table view with every value.
 import { h, s, mount } from '../dom.js';
 import { t, tn, lazyIntl } from '../i18n.js';
 import { bytesParts, fmtBytes, fmtNum } from '../format.js';
-import { icon } from '../art.js';
 import { segmented } from '../ui.js';
 
 // Validated with the dataviz palette checks (dark mode, card surface): lightness band, chroma, CVD and contrast pass.
@@ -266,7 +265,7 @@ function curveTable(d) {
 }
 
 // ---------- Screen ----------
-export function distributionView({ dist: d, where, onBack, onReviewLarge, onCleanup }) {
+export function distributionView({ dist: d, onCleanup }) {
   let mode = 'chart';
   const cols = columnsChart(d), curve = curveChart(d);
   const approx = (v) => '≈ ' + fmtBytes(v);
@@ -301,13 +300,10 @@ export function distributionView({ dist: d, where, onBack, onReviewLarge, onClea
   onCleanup(() => offs.splice(0).forEach((f) => f()));
   const view = segmented([{ value: 'chart', label: t('Gráficos') }, { value: 'table', label: t('Tabela') }], mode, (v) => { mode = v; paint(); }, t('Mostrar como'));
   const aboveShare = d.bytes ? d.aboveBytes / d.bytes : 0;
-  const el = h('section', { class: 'dz enter', dataset: { mod: 'files' }, 'aria-label': t('Distribuição de tamanhos') },
-    h('div', { class: 'fl-bar' },
-      h('button', { class: 'btn sm ghost', type: 'button', onClick: onBack }, icon('back', 15), t('Voltar aos resultados')),
-      h('span', { class: 'fl-where-tag' }, where)),
+  const el = h('section', { class: 'dz enter', 'aria-label': t('Distribuição de tamanhos') },
     h('div', { class: 'dz-scroll' },
       h('header', { class: 'dz-head' },
-        h('h2', { class: 'fl-title dz-title' }, t('Distribuição de tamanhos')),
+        h('h2', { class: 'dz-title' }, t('Distribuição de tamanhos')),
         h('p', { class: 'sub dz-sub' }, t('{files} ocupam {size}.', { files: tn(d.files, '{n} arquivo', '{n} arquivos'), size: fmtBytes(d.bytes) }), ' ',
           h('strong', null, t('O 1% maior dos arquivos ocupa {share} do espaço, e metade do espaço está em arquivos a partir de {size}.', { share: pct(d.top1Share), size: approx(d.halfSpaceAt) })))),
       h('div', { class: 'dz-tools' }, view),
@@ -315,11 +311,9 @@ export function distributionView({ dist: d, where, onBack, onReviewLarge, onClea
         h('div', { class: 'dz-card-h' }, h('h3', null, t('Arquivos e espaço por faixa de tamanho')),
           h('p', null, t('Quantos arquivos há em cada faixa e quanto do espaço eles ocupam.'))),
         body1),
-      d.aboveFiles && onReviewLarge ? h('div', { class: 'dz-large' },
-        h('span', { class: 'dz-large-ic', 'aria-hidden': 'true' }, icon('folder', 19)),
+      d.aboveFiles ? h('div', { class: 'dz-large' },
         h('div', null, h('b', null, t('Arquivos grandes (a partir de {size})', { size: fmtBytes(d.threshold) })),
-          h('span', null, t('{files} · {size} · {share} do espaço analisado', { files: tn(d.aboveFiles, '{n} arquivo', '{n} arquivos'), size: fmtBytes(d.aboveBytes), share: pct(aboveShare) }))),
-        h('button', { class: 'btn sm', type: 'button', onClick: onReviewLarge }, t('Revisar'))) : null,
+          h('span', null, t('{files} · {size} · {share} do espaço analisado', { files: tn(d.aboveFiles, '{n} arquivo', '{n} arquivos'), size: fmtBytes(d.aboveBytes), share: pct(aboveShare) })))) : null,
       h('div', { class: 'dz-row' },
         h('article', { class: 'dz-card' },
           h('div', { class: 'dz-card-h' }, h('h3', null, t('Concentração do espaço')),
@@ -328,7 +322,7 @@ export function distributionView({ dist: d, where, onBack, onReviewLarge, onClea
         h('article', { class: 'dz-card dz-stats' },
           h('div', { class: 'dz-card-h' }, h('h3', null, t('Números'))),
           h('dl', null, stats.map(([k, v]) => h('div', null, h('dt', null, k), h('dd', null, v)))))),
-      h('p', { class: 'dz-note' }, t('Arquivos visíveis deste local, sem a pasta Biblioteca, itens ocultos e pacotes (apps, bibliotecas de Fotos). Espaço é o que os arquivos ocupam no disco; arquivos clonados, compactados ou esparsos ocupam menos que o tamanho somado. Valores com ≈ são estimados com erro de até 12%.'))));
+      h('p', { class: 'dz-note' }, t('Todos os arquivos da pasta ou do volume analisado, com itens ocultos e a Biblioteca, num só dispositivo; marcadores do iCloud, ainda não baixados, não entram. Espaço é o que os arquivos ocupam no disco; arquivos clonados, compactados ou esparsos ocupam menos que o tamanho somado. Valores com ≈ são estimados com erro de até 12%.'))));
   paint();
   return el;
 }

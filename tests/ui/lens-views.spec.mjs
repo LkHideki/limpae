@@ -22,8 +22,8 @@ const LENS = `{
   lens_children: ({ nodeId }) => (${JSON.stringify(TREE)})[nodeId],
 }`;
 
-async function openLens(page) {
-  await boot(page, LENS);
+async function openLens(page, lens = LENS) {
+  await boot(page, lens);
   await nav(page, 'Mapa do Disco').click();
   await page.locator('#dock .go').click();
   await expect(page.locator('.sun-seg').first()).toBeVisible({ timeout: 8000 });
@@ -113,5 +113,90 @@ test.describe('Disk Map views', () => {
     await expect(page.locator('.crumb.cur')).toHaveText('Projects');
     await expect(page.locator('.sun-host')).toBeHidden();
     await expect(page.locator('.bub').first()).toBeVisible();
+  });
+});
+
+// A small distribution in the backend's shape (sizestats::Distribution): 1000 files, 10 GB, threshold 70 MB.
+const DIST = JSON.stringify({
+  files: 1000, bytes: 10e9, logicalBytes: 9.8e9, empty: 3, mean: 9.8e6, median: 2300, p90: 59000, p99: 1.46e6, largest: 4e9,
+  halfSpaceAt: 7.2e6, top1Share: 0.715, top10Share: 0.939, gini: 0.94,
+  bins: [
+    { lo: 0, hi: 1000, files: 345, bytes: 0.11e9 }, { lo: 1000, hi: 10000, files: 387, bytes: 0.17e9 },
+    { lo: 10000, hi: 100000, files: 193, bytes: 0.48e9 }, { lo: 100000, hi: 1e6, files: 61, bytes: 1.71e9 },
+    { lo: 1e6, hi: 1e7, files: 10, bytes: 2.88e9 }, { lo: 1e7, hi: 1e8, files: 2, bytes: 1.75e9 },
+    { lo: 1e8, hi: 1e9, files: 1, bytes: 0.67e9 }, { lo: 1e9, hi: 1e10, files: 1, bytes: 2.23e9 }, { lo: 1e10, hi: null, files: 0, bytes: 0 },
+  ],
+  curve: [{ files: 0, space: 0 }, { files: 0.001, space: 0.223 }, { files: 0.002, space: 0.29 }, { files: 0.004, space: 0.465 }, { files: 0.014, space: 0.753 }, { files: 0.075, space: 0.924 }, { files: 0.268, space: 0.972 }, { files: 0.655, space: 0.989 }, { files: 1, space: 1 }],
+  threshold: 70e6, aboveFiles: 2, aboveBytes: 3.1e9,
+});
+const withDist = (d) => LENS.replace(/,?\s*\}$/, `, lens_distribution: () => (${d}) }`);
+const distTab = (page) => page.getByRole('button', { name: en('Distribuição'), exact: true });
+
+test.describe('Disk Map size distribution', () => {
+  test('third view of the same scan: reads the backend numbers, keyboard tooltip, table, back to the ring', async ({ page }) => {
+    await openLens(page, withDist(DIST));
+    await distTab(page).click();
+    await expect(distTab(page)).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('heading', { name: en('Distribuição de tamanhos') })).toBeVisible();
+    await expect(page.locator('.sun-host')).toBeHidden();
+    await expect(page.locator('.dz-sub')).toContainText('71.5%');
+    await expect(page.locator('.dz-sub')).toContainText('≈ 7.2 MB');
+    // One focusable hit target per size class, each named with its numbers (reachable without a pointer).
+    const bands = page.locator('.dz-hit');
+    await expect(bands).toHaveCount(9);
+    await expect(bands.nth(4)).toHaveAttribute('aria-label', en('{range}: {fp} dos arquivos ({n}), {bp} do espaço ({size})', { range: '1–10 MB', fp: '1%', n: '10', bp: '28.8%', size: '2.9\u00a0GB' }));
+    await bands.nth(4).focus();
+    const tip = page.locator('.dz-tip').first();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText('28.8%');
+    await expect(page.locator('.dz-mark-t')).toHaveText(en('Grandes: a partir de {size}', { size: '70 MB' }));
+    await expect(page.locator('.dz-large')).toContainText('31%');
+    // The review shortcut lived in Files; here the card only informs.
+    await expect(page.locator('.dz-large').getByRole('button')).toHaveCount(0);
+    await expect(page.locator('.dz-note')).toContainText(en('Todos os arquivos da pasta ou do volume analisado, com itens ocultos e a Biblioteca, num só dispositivo; marcadores do iCloud, ainda não baixados, não entram. Espaço é o que os arquivos ocupam no disco; arquivos clonados, compactados ou esparsos ocupam menos que o tamanho somado. Valores com ≈ são estimados com erro de até 12%.').slice(0, 40));
+    const mode = page.getByRole('group', { name: en('Mostrar como') });
+    await mode.getByRole('button', { name: en('Tabela') }).click();
+    await expect(mode.getByRole('button', { name: en('Tabela') })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('.dz-table').first().locator('tbody tr')).toHaveCount(9);
+    await expect(page.locator('.dz-table').first().locator('tbody tr').nth(4)).toContainText('2.9 GB');
+    await page.getByRole('button', { name: en('Anel'), exact: true }).click();
+    await expect(page.locator('.sun-seg').first()).toBeVisible();
+    await expect(page.locator('.dz')).toHaveCount(0);
+  });
+
+  test('the concentration curve answers the keyboard', async ({ page }) => {
+    await openLens(page, withDist(DIST));
+    await distTab(page).click();
+    await page.locator('.dz-row .dz-svg').focus();
+    await page.keyboard.press('ArrowRight');
+    const tip = page.locator('.dz-row .dz-tip');
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(en('Os {x} maiores arquivos', { x: '1%' }));
+  });
+
+  test('no distribution, or no files, no option', async ({ page }) => {
+    await openLens(page, withDist('null'));
+    await expect(distTab(page)).toHaveCount(0);
+    await expect(page.getByRole('button', { name: en('Bolhas'), exact: true })).toBeVisible();
+  });
+
+  test('a distribution with zero files offers no option', async ({ page }) => {
+    await openLens(page, withDist(JSON.stringify({ ...JSON.parse(DIST), files: 0 })));
+    await expect(distTab(page)).toHaveCount(0);
+  });
+
+  test('a distribution of a few files still draws and answers the keyboard', async ({ page }) => {
+    const few = JSON.stringify({ files: 4, bytes: 4e6, logicalBytes: 4e6, empty: 0, mean: 1e6, median: 1e6, p90: 2e6, p99: 2e6, largest: 2e6,
+      halfSpaceAt: 1e6, top1Share: 0.5, top10Share: 0.5, gini: 0.25,
+      bins: [0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10].map((lo, i) => ({ lo, hi: i === 8 ? null : (lo || 100) * 10, files: i === 4 ? 4 : 0, bytes: i === 4 ? 4e6 : 0 })),
+      curve: [{ files: 0, space: 0 }, { files: 0.25, space: 0.5 }, { files: 1, space: 1 }], threshold: 70e6, aboveFiles: 0, aboveBytes: 0 });
+    await openLens(page, withDist(few));
+    await distTab(page).click();
+    await expect(page.locator('.dz-hit')).toHaveCount(9);
+    await expect(page.locator('.dz-large')).toHaveCount(0);
+    await page.locator('.dz-row .dz-svg').focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.locator('.dz-row .dz-tip')).toBeVisible();
+    await expect(page.locator('.dz-row .dz-tip')).not.toContainText('NaN');
   });
 });
