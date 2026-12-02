@@ -17,6 +17,7 @@ export default {
   'Contêiner compartilhado': { en: 'Shared container', id: 'Kontainer bersama' },
   // apps.rs: weak-evidence reasons
   'Correspondência pelo nome': { en: 'Matched by name', id: 'Cocok berdasarkan nama' },
+  'O identificador do app não é um domínio reverso': { en: "The app's identifier is not a reverse domain", id: 'Pengenal aplikasi bukan domain terbalik' },
   'Mesmo prefixo do app, sem confirmação': { en: 'Same prefix as the app, not confirmed', id: 'Prefiks sama dengan aplikasi, belum dikonfirmasi' },
   'O agente executa um programa fora do app': { en: 'The agent runs a program outside the app', id: 'Agen menjalankan program di luar aplikasi' },
   'Não foi possível ler o agente': { en: 'Couldn’t read the agent', id: 'Agen tidak dapat dibaca' },

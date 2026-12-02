@@ -240,7 +240,7 @@ pub async fn app_leftovers(app: AppHandle, state: State<'_, Shared>, app_id: u64
         let (info, other_copy) = {
             let apps = lock(&st.apps);
             let info = apps.get(&app_id).cloned().ok_or(ERR_APP_GONE)?;
-            let other = apps.iter().any(|(id, a)| *id != app_id && a.bundle_id == info.bundle_id);
+            let other = apps.iter().any(|(id, a)| *id != app_id && a.bundle_id.eq_ignore_ascii_case(&info.bundle_id));
             (info, other)
         };
         let mut items = find_leftovers(&st.home, &info, p.cancel_flag());

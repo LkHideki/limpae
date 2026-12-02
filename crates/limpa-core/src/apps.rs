@@ -102,7 +102,7 @@ pub fn list_apps(roots: &[PathBuf], running: &HashSet<String>, own_bundle_id: &s
                 return None;
             }
             let meta = read_meta(&path)?;
-            if meta.bundle_id.starts_with("com.apple.") || meta.bundle_id == own_bundle_id {
+            if is_apple_id(&meta.bundle_id) || meta.bundle_id.eq_ignore_ascii_case(own_bundle_id) {
                 return None;
             }
             let size = alloc_size(&path, p.cancel_flag());
@@ -117,6 +117,12 @@ pub fn list_apps(roots: &[PathBuf], running: &HashSet<String>, own_bundle_id: &s
     }
     apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.path.clone()));
     apps
+}
+
+/// Apple's own ids, compared without case: APFS is usually case-insensitive, so `COM.APPLE.mail` names the same
+/// `~/Library` folders as `com.apple.mail`.
+fn is_apple_id(id: &str) -> bool {
+    id.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("com.apple."))
 }
 
 fn is_plain_component(s: &str) -> bool {
@@ -223,6 +229,7 @@ const NOTE_AGENT_OUTSIDE: &str = "O agente executa um programa fora do app";
 const NOTE_AGENT_UNREADABLE: &str = "Não foi possível ler o agente";
 const NOTE_GROUP_UNDECLARED: &str = "Grupo não declarado pelo app";
 const NOTE_GROUP_SHARED: &str = "Grupo do fornecedor, pode ser compartilhado";
+const NOTE_ID_NOT_REVERSE_DNS: &str = "O identificador do app não é um domínio reverso";
 
 /// How sure we are that a path belongs to the app being uninstalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,6 +278,7 @@ fn candidates(lib: &Path, app: &AppInfo, own: &Ownership, other_app: &dyn Fn(&st
     // Components shipped inside this bundle keep their own data under their own ids.
     ids.extend(own.embedded_ids.iter().map(String::as_str).filter(|id| is_plain_component(id) && *id != b));
     let mine = |id: &str| id == b || own.embedded_ids.contains(id);
+    let reverse_dns = crate::apps_extra::is_bundle_id(b);
     let mut out = Vec::new();
 
     for id in &ids {
@@ -279,7 +287,15 @@ fn candidates(lib: &Path, app: &AppInfo, own: &Ownership, other_app: &dyn Fn(&st
             if fs::symlink_metadata(&path).is_err() {
                 continue;
             }
-            let evidence = if *dir == "LaunchAgents" { agent_evidence(&path, &app.path) } else { Evidence::Confirmed };
+            let evidence = if *dir == "LaunchAgents" {
+                agent_evidence(&path, &app.path)
+            } else if *id == b && !reverse_dns {
+                // `AddressBook`, `Google`, `com.vendor`: such names in ~/Library are as likely another program's
+                // as this app's, so the bundle's word alone is not proof.
+                Evidence::Weak(NOTE_ID_NOT_REVERSE_DNS)
+            } else {
+                Evidence::Confirmed
+            };
             out.push(Candidate { path, label, evidence });
         }
     }
@@ -367,7 +383,7 @@ pub fn find_leftovers_with(
     other_app: &dyn Fn(&str) -> bool,
     cancel: &AtomicBool,
 ) -> Vec<Item> {
-    if !is_plain_component(&app.bundle_id) {
+    if !is_plain_component(&app.bundle_id) || is_apple_id(&app.bundle_id) {
         return Vec::new();
     }
     let lib = home.join("Library");
@@ -606,6 +622,32 @@ mod tests {
             "Estado das janelas"
         );
         assert!(items[0].path.ends_with(format!("Application Support/{id}")), "biggest selected first");
+    }
+
+    #[test]
+    fn apple_ids_in_any_case_find_nothing() {
+        let (_t, home) = fake_home();
+        let l = home.join("Library");
+        touch(&l.join("Containers/com.apple.mail/c"), 10);
+        touch(&l.join("Application Support/com.apple.mail/d"), 10);
+        for id in ["COM.APPLE.mail", "Com.Apple.mail", "com.apple.mail"] {
+            assert!(leftovers(&home, &app_info("Mail", id)).is_empty(), "{id}");
+        }
+        assert!(is_apple_id("COM.apple.x") && !is_apple_id("com.applex.y") && !is_apple_id("com.app"));
+    }
+
+    #[test]
+    fn non_reverse_dns_ids_are_never_preselected() {
+        let (_t, home) = fake_home();
+        let l = home.join("Library");
+        touch(&l.join("Application Support/AddressBook/db"), 10);
+        touch(&l.join("Application Support/com.vendor/db"), 10);
+        for id in ["AddressBook", "com.vendor"] {
+            let items = leftovers(&home, &app_info("Rogue", id));
+            assert_eq!(items.len(), 1, "{id}");
+            assert!(!items[0].selected, "{id}: listed only as a weak match");
+            assert_eq!(items[0].note.as_deref(), Some(NOTE_ID_NOT_REVERSE_DNS));
+        }
     }
 
     #[test]
