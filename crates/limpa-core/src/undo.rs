@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::guard::Guard;
 use crate::log::ActionLog;
 
 /// Journal lines kept when pruning; older restorable entries beyond this are dropped from the undo list (the
@@ -81,6 +82,7 @@ pub struct RestoreOutcome {
 pub struct TrashJournal {
     path: PathBuf,
     home: PathBuf,
+    guard: Guard,
     lock: Mutex<()>,
 }
 
@@ -98,7 +100,7 @@ fn now() -> i64 {
 
 impl TrashJournal {
     pub fn new(path: PathBuf, home: &Path) -> Self {
-        Self { path, home: home.to_path_buf(), lock: Mutex::new(()) }
+        Self { path, home: home.to_path_buf(), guard: Guard::new(home), lock: Mutex::new(()) }
     }
 
     /// ~/Library/Logs/Limpae/trashed.jsonl
@@ -138,21 +140,33 @@ impl TrashJournal {
     }
 
     /// A Trash location Limpae may move things out of: ~/.Trash or a volume's .Trashes, never anything else, so a
-    /// tampered journal cannot turn restore into an arbitrary move.
+    /// tampered journal cannot turn restore into an arbitrary move. Checked on the names as written and again on
+    /// the canonical parent, so a symlinked folder inside the Trash cannot point the move elsewhere.
     fn in_a_trash(&self, p: &Path) -> bool {
-        if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) || !p.is_absolute() {
+        let Some(root) = self.trash_root(p) else { return false };
+        let (Ok(root), Some(Ok(parent))) = (fs::canonicalize(&root), p.parent().map(fs::canonicalize)) else {
             return false;
+        };
+        parent.starts_with(root)
+    }
+
+    /// The Trash folder `p` lies in by its names alone: `~/.Trash` or `/Volumes/<name>/.Trashes/<uid>`.
+    fn trash_root(&self, p: &Path) -> Option<PathBuf> {
+        if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) || !p.is_absolute() {
+            return None;
         }
         let home_trash = self.home.join(".Trash");
         if p.starts_with(&home_trash) && p != home_trash {
-            return true;
+            Some(home_trash)
+        } else {
+            let parts: Vec<_> = p.components().collect();
+            // /Volumes/<name>/.Trashes/<uid>/<item...>
+            let volume_trash = parts.len() >= 6
+                && parts[1].as_os_str() == "Volumes"
+                && parts[3].as_os_str() == ".Trashes"
+                && parts[4].as_os_str().to_str().is_some_and(|u| u.parse::<u32>().is_ok());
+            volume_trash.then(|| parts[..5].iter().collect())
         }
-        let parts: Vec<_> = p.components().collect();
-        // /Volumes/<name>/.Trashes/<uid>/<item...>
-        parts.len() >= 6
-            && parts[1].as_os_str() == "Volumes"
-            && parts[3].as_os_str() == ".Trashes"
-            && parts[4].as_os_str().to_str().is_some_and(|u| u.parse::<u32>().is_ok())
     }
 
     fn state(&self, e: &Entry) -> State {
@@ -170,9 +184,12 @@ impl TrashJournal {
             _ => return State::Occupied,
         }
         match e.from.parent().map(fs::symlink_metadata) {
-            Some(Ok(md)) if md.is_dir() => State::Ready,
-            _ => State::NoFolder,
+            Some(Ok(md)) if md.is_dir() => {}
+            _ => return State::NoFolder,
         }
+        // A journal line is only data in a user-writable file: never move an item somewhere a Trash move could not
+        // have taken it from (a forbidden area, outside home and external volumes, through a symlinked folder).
+        if self.guard.may_restore_to(&e.from) { State::Ready } else { State::Gone }
     }
 
     /// Batches with at least one item still in the Trash, newest first. Items that left the Trash are omitted.
@@ -297,6 +314,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tampered_journal_cannot_restore_into_forbidden_places_or_through_symlinks() {
+        let f = fx();
+        fs::create_dir_all(f.home.join(".ssh")).unwrap();
+        let to = f.home.join(".Trash/key");
+        fs::write(&to, b"k").unwrap();
+        f.j.record("evil", &f.home.join(".ssh/authorized_keys"), &to, 1);
+        let outside = f.home.parent().unwrap().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let to2 = f.home.join(".Trash/x");
+        fs::write(&to2, b"x").unwrap();
+        f.j.record("evil", &outside.join("x"), &to2, 1);
+        // A symlinked folder inside the Trash pointing out of it.
+        fs::write(outside.join("victim"), b"v").unwrap();
+        std::os::unix::fs::symlink(&outside, f.home.join(".Trash/link")).unwrap();
+        f.j.record("evil", &f.home.join("Documents/victim"), &f.home.join(".Trash/link/victim"), 1);
+        assert!(f.j.batches().is_empty(), "none of these is offered");
+        assert!(f.j.restore(&["evil".into()], &f.log).is_empty());
+        assert!(to.exists() && to2.exists() && outside.join("victim").exists());
+        assert!(!f.home.join(".ssh/authorized_keys").exists() && !f.home.join("Documents/victim").exists());
+    }
+
+    #[test]
     fn never_overwrites_what_now_occupies_the_original_path() {
         let f = fx();
         let (from, to) = f.trashed("b", "a.txt");
@@ -352,9 +391,9 @@ mod tests {
         assert!(f.j.restore(&["evil".into()], &f.log).is_empty());
         assert!(victim.exists());
         assert!(!f.j.in_a_trash(&f.home.join(".Trash/../Documents/x")));
-        assert!(f.j.in_a_trash(Path::new("/Volumes/USB/.Trashes/501/x")));
-        assert!(!f.j.in_a_trash(Path::new("/Volumes/USB/.Trashes/abc/x")));
-        assert!(!f.j.in_a_trash(&f.home.join(".Trash")));
+        assert_eq!(f.j.trash_root(Path::new("/Volumes/USB/.Trashes/501/x")), Some("/Volumes/USB/.Trashes/501".into()));
+        assert!(f.j.trash_root(Path::new("/Volumes/USB/.Trashes/abc/x")).is_none());
+        assert!(f.j.trash_root(&f.home.join(".Trash")).is_none());
     }
 
     #[test]

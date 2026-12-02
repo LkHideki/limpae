@@ -307,6 +307,26 @@ impl Guard {
         if allowed { Ok(real) } else { Err(GuardError::OutsideRoot) }
     }
 
+    /// Whether a restore may put an item back at `path`, which does not exist yet: the same places a Trash move may
+    /// take an item from (home, an installed-apps folder, user data on an external volume), never a protected or
+    /// forbidden location. The parent is canonicalized, so a symlinked folder cannot redirect the restore.
+    pub fn may_restore_to(&self, path: &Path) -> bool {
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+            return false;
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return false };
+        let Ok(parent) = fs::canonicalize(parent) else { return false };
+        let real = parent.join(name);
+        if self.protected.iter().any(|p| p.starts_with(&real) || starts_with_nocase(p, &real))
+            || self.forbidden.iter().any(|f| real.starts_with(f) || starts_with_nocase(&real, f))
+        {
+            return false;
+        }
+        self.in_home(&real)
+            || self.is_installed_app(&real)
+            || external_volume(&real).is_some_and(|root| volume_user_data(&real, &root))
+    }
+
     fn in_home(&self, real: &Path) -> bool {
         real.starts_with(&self.home) && real != self.home
     }
