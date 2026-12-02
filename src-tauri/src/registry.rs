@@ -23,6 +23,8 @@ pub enum Task {
 struct Entry {
     item: Item,
     task: Task,
+    /// The scan group the item was listed in (an id from the shared counter, unique across scans).
+    group: u64,
 }
 
 /// Result of resolving ids for a removal: what to remove, and what was refused (with a user-facing reason).
@@ -45,6 +47,9 @@ pub const TASK_PRIVACY: Task = Task::Other("privacy");
 pub const ERR_PRIVACY_ONLY: &str = "itens de privacidade só podem ser removidos pela tela de Privacidade";
 /// Items chosen in Disk Map; removable through `remove` (Trash policy).
 pub const TASK_LENS: Task = Task::Other("lens");
+/// Sets of identical files; every set must keep one copy on disk.
+pub const TASK_DUPLICATES: Task = Task::Other("duplicates");
+pub const ERR_LAST_COPY: &str = "é a última cópia intacta deste arquivo; mantenha pelo menos uma";
 
 #[derive(Default)]
 pub struct Registry {
@@ -71,13 +76,14 @@ impl Registry {
             .into_iter()
             .map(|g| {
                 let total = g.total();
+                let group = self.alloc_id();
                 let items = g
                     .items
                     .into_iter()
                     .map(|item| {
                         let id = self.alloc_id();
                         let dto = ItemDto::new(id, &item);
-                        self.entries.insert(id, Entry { item, task });
+                        self.entries.insert(id, Entry { item, task, group });
                         dto
                     })
                     .collect();
@@ -134,6 +140,24 @@ impl Registry {
         })
     }
 
+    /// Refuses duplicate-set members whose removal would leave the set without an intact copy: some member that is
+    /// not being removed must still be on disk as the scan saw it (same inode, size and modification time). The
+    /// keeper may have been deleted, moved or edited since the scan, and the UI may send every copy.
+    pub fn keep_one_copy(&self, resolved: &mut Resolved) {
+        let requested: HashSet<u64> = resolved.items.iter().map(|(id, _)| *id).collect();
+        let mut intact: HashMap<u64, bool> = HashMap::new();
+        let (keep, refuse): (Vec<_>, Vec<_>) = std::mem::take(&mut resolved.items).into_iter().partition(|(id, _)| {
+            let Some(e) = self.entries.get(id).filter(|e| e.task == TASK_DUPLICATES) else { return true };
+            *intact.entry(e.group).or_insert_with(|| {
+                self.entries
+                    .iter()
+                    .any(|(other, o)| o.group == e.group && !requested.contains(other) && unchanged(&o.item))
+            })
+        });
+        resolved.items = keep;
+        resolved.rejected.extend(refuse.into_iter().map(|(id, _)| (id, ERR_LAST_COPY)));
+    }
+
     fn resolve(&self, ids: &[u64], accept: impl Fn(Task) -> Result<(), &'static str>) -> Resolved {
         let mut seen = HashSet::new();
         let mut out = Resolved::default();
@@ -148,6 +172,16 @@ impl Registry {
         }
         out
     }
+}
+
+/// The regular file the scan listed, untouched since: same (device, inode), allocated size and mtime.
+fn unchanged(item: &Item) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::symlink_metadata(&item.path) else { return false };
+    md.is_file()
+        && item.ident == Some((md.dev(), md.ino()))
+        && md.blocks().saturating_mul(512) == item.size
+        && item.modified == Some(md.mtime())
 }
 
 #[cfg(test)]
@@ -170,6 +204,46 @@ mod tests {
 
     fn ids(groups: &[GroupDto]) -> Vec<u64> {
         groups.iter().flat_map(|g| g.items.iter().map(|i| i.id)).collect()
+    }
+
+    #[test]
+    fn a_duplicate_set_always_keeps_an_intact_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let t = tempfile::tempdir().unwrap();
+        let mk = |n: &str| {
+            let p = t.path().join(n);
+            std::fs::write(&p, vec![7u8; 50_000]).unwrap();
+            let size = std::fs::metadata(&p).unwrap().blocks() * 512;
+            Item::new(p, size, Policy::MoveToTrash)
+        };
+        let set = Group {
+            id: "dup-1".into(),
+            title: String::new(),
+            description: String::new(),
+            items: vec![mk("a"), mk("b"), mk("c")],
+        };
+        let mut r = Registry::new();
+        let all = ids(&r.replace(TASK_DUPLICATES, vec![set]));
+        // Every copy requested: all refused.
+        let mut res = r.resolve_removal(&all);
+        r.keep_one_copy(&mut res);
+        assert!(res.items.is_empty());
+        assert_eq!(res.rejected.len(), 3);
+        assert!(res.rejected.iter().all(|(_, why)| *why == ERR_LAST_COPY));
+        // Two of three, keeper intact: allowed.
+        let mut res = r.resolve_removal(&all[1..]);
+        r.keep_one_copy(&mut res);
+        assert_eq!(res.items.len(), 2);
+        // The keeper was edited after the scan: it no longer proves anything.
+        std::fs::write(t.path().join("a"), vec![1u8; 90_000]).unwrap();
+        let mut res = r.resolve_removal(&all[1..]);
+        r.keep_one_copy(&mut res);
+        assert!(res.items.is_empty(), "no intact copy would remain");
+        // Other tasks are unaffected.
+        let other = ids(&r.replace(Task::Large, vec![group("x", &[("y", 1)])]));
+        let mut res = r.resolve_removal(&other);
+        r.keep_one_copy(&mut res);
+        assert_eq!(res.items.len(), 1);
     }
 
     #[test]

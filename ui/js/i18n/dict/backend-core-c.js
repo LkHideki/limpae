@@ -58,6 +58,7 @@ export default {
   'sem permissão: o item pertence ao sistema ou a outro usuário': { en: 'no permission: the item belongs to the system or another user', id: 'tidak ada izin: item milik sistem atau pengguna lain' },
   'não foi possível mover para o Lixo ({detail})': { en: 'could not move to the Trash ({detail})', id: 'tidak dapat dipindahkan ke Tempat Sampah ({detail})' },
   'sem permissão para remover este item': { en: 'no permission to remove this item', id: 'tidak ada izin untuk menghapus item ini' },
+  'é a última cópia intacta deste arquivo; mantenha pelo menos uma': { en: 'this is the last intact copy of the file; keep at least one', id: 'ini salinan utuh terakhir dari berkas ini; simpan setidaknya satu' },
   'o item não existe mais': { en: 'the item no longer exists', id: 'item sudah tidak ada' },
   'o item está em uso; tente de novo': { en: 'the item is in use; try again', id: 'item sedang digunakan; coba lagi' },
   'Lixeira': { en: 'Trash', id: 'Tempat Sampah' },

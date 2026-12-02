@@ -303,7 +303,12 @@ pub async fn remove(state: State<'_, Shared>, ids: Vec<u64>, permanent: Option<b
         let session = ScanSession::new(&st);
         let opts =
             RemoveOptions { permanent: permanent.unwrap_or(false), cancel: Some(&session.flag), ..Default::default() };
-        let mut resolved = lock(&st.registry).resolve_removal(&ids);
+        let mut resolved = {
+            let reg = lock(&st.registry);
+            let mut r = reg.resolve_removal(&ids);
+            reg.keep_one_copy(&mut r);
+            r
+        };
         // An app opened after the scan must not lose its cache while running.
         let keys = running_keys();
         let (busy, free): (Vec<_>, Vec<_>) =

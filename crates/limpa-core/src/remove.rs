@@ -96,11 +96,18 @@ impl Remover for SystemRemover {
     }
 }
 
-/// The scan's (device, inode) must still be what the path names; otherwise the user reviewed a different file.
+/// The scan's (device, inode) must still be what the path names; otherwise the user reviewed a different file. A
+/// user file (Trash policy) must also keep its modification time: an in-place edit keeps the inode, and the user
+/// decided on the content the scan showed. Caches and logs change constantly and are regenerable, so they don't.
 fn same_file(item: &Item, real: PathBuf) -> Result<PathBuf, GuardError> {
     let Some(ident) = item.ident else { return Ok(real) };
     let md = fs::symlink_metadata(&real).map_err(|_| GuardError::Missing)?;
-    if (md.dev(), md.ino()) == ident { Ok(real) } else { Err(GuardError::Changed) }
+    if (md.dev(), md.ino()) != ident {
+        return Err(GuardError::Changed);
+    }
+    let edited =
+        matches!(item.policy, Policy::MoveToTrash) && md.is_file() && item.modified.is_some_and(|m| m != md.mtime());
+    if edited { Err(GuardError::Changed) } else { Ok(real) }
 }
 
 /// User-facing reason for a failed removal. std's messages are English ("Permission denied (os error 13)").
@@ -668,6 +675,19 @@ mod tests {
         assert!(out[2].ok);
         assert!(a.join("a").exists() && b.join("keep").exists());
         assert_eq!(preflight(&items[..1], &f.guard, false, &excluded)[0].error.as_deref(), Some(EXCLUDED));
+    }
+
+    #[test]
+    fn a_user_file_edited_after_the_scan_is_refused() {
+        let f = fixture();
+        let doc = f.home.join("Documents/report.txt");
+        fs::write(&doc, b"v1").unwrap();
+        let item = f.item(doc.clone(), Policy::MoveToTrash);
+        let old = fs::metadata(&doc).unwrap().modified().unwrap() - std::time::Duration::from_secs(120);
+        fs::File::options().write(true).open(&doc).unwrap().set_modified(old).unwrap(); // same inode, new mtime
+        let out = remove_items_with(&[item], &f.guard, &SystemRemover, &f.log, RemoveOptions::default());
+        assert_eq!(out[0].error.as_deref(), Some(GuardError::Changed.to_string().as_str()));
+        assert!(doc.exists());
     }
 
     #[test]

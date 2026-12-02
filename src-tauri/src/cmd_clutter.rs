@@ -12,7 +12,7 @@ use tauri::{AppHandle, State};
 
 use crate::commands::{Shared, blocking, run_scan, store};
 use crate::dto::ScanResult;
-use crate::registry::{ERR_UNKNOWN_ITEM, Task};
+use crate::registry::{ERR_UNKNOWN_ITEM, TASK_DUPLICATES, Task};
 use crate::state::lock;
 
 /// Minimum allocated size for the duplicates scan.
@@ -71,7 +71,7 @@ pub async fn scan_duplicates(app: AppHandle, state: State<'_, Shared>, location:
     run_scan(app, &state, "duplicates", move |st, p| {
         let root = resolve(st, location)?;
         let groups = clutter::duplicates(&root, DUP_MIN_BYTES, p);
-        store(st, Task::Other("duplicates"), groups, p)
+        store(st, TASK_DUPLICATES, groups, p)
     })
     .await
 }
@@ -88,7 +88,7 @@ pub async fn scan_download_dups(app: AppHandle, state: State<'_, Shared>) -> Res
         } else {
             Vec::new()
         };
-        store(st, Task::Other("duplicates"), groups, p)
+        store(st, TASK_DUPLICATES, groups, p)
     })
     .await
 }
