@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
+use crate::fsenum::{self, Kind as FsKind};
 use crate::model::{Group, Item, Policy, Progress};
-use crate::size::own_bytes;
 
 /// Directories that are a single document or library to the user; never descended into.
 const PACKAGE_EXTS: &[&str] = &[
@@ -99,32 +99,37 @@ fn walk(dir: &Path, is_home: bool, dev: u64, min: u64, found: &AtomicU64, p: &Pr
         return Vec::new();
     }
     p.report(dir, found.load(Ordering::Relaxed));
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let entries = crate::size::stat_entries(rd);
-    entries
-        .par_iter()
-        .flat_map_iter(|(e, md)| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if md.dev() != dev || name.starts_with('.') || (is_home && name == "Library") {
-                return Vec::new();
-            }
-            let path = e.path();
-            if md.is_dir() {
-                if is_package(&path) {
-                    return Vec::new();
+    // The home folder itself may be reached through a symlink; nothing below it is.
+    let Ok(listing) = fsenum::read_dir(dir, is_home) else { return Vec::new() };
+    if listing.dev != dev {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut subdirs = Vec::new();
+    for e in &listing.entries {
+        let name = listing.name(e);
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b".") || (is_home && bytes == b"Library") {
+            continue;
+        }
+        match e.kind {
+            FsKind::Dir if e.mount_point => {}
+            FsKind::Dir => {
+                let path = dir.join(name);
+                if !is_package(&path) {
+                    subdirs.push(path);
                 }
-                return walk(&path, false, dev, min, found, p);
             }
             // Allocated, not logical, size: evicted iCloud placeholders weigh nothing.
-            let bytes = own_bytes(md);
-            if md.is_file() && bytes >= min {
-                found.fetch_add(bytes, Ordering::Relaxed);
-                return vec![(path, bytes)];
+            FsKind::File if e.alloc >= min => {
+                found.fetch_add(e.alloc, Ordering::Relaxed);
+                out.push((dir.join(name), e.alloc));
             }
-            Vec::new()
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    out.extend(subdirs.par_iter().flat_map_iter(|d| walk(d, false, dev, min, found, p)).collect::<Vec<_>>());
+    out
 }
 
 fn ext_lower(path: &Path) -> Option<String> {

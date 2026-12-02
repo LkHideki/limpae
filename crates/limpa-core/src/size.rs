@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
+use crate::fsenum;
+
 type Seen = Mutex<HashSet<(u64, u64)>>;
 
 /// Bytes actually allocated on disk under `path` (st_blocks * 512), which is
@@ -14,8 +16,11 @@ type Seen = Mutex<HashSet<(u64, u64)>>;
 /// entered, and hard links are counted once. Unreadable entries count as 0.
 pub fn alloc_size(path: &Path, cancel: &AtomicBool) -> u64 {
     let Ok(md) = fs::symlink_metadata(path) else { return 0 };
+    if !md.is_dir() {
+        return own_bytes(&md);
+    }
     let seen = Mutex::new(HashSet::new());
-    walk(path, &md, md.dev(), &seen, cancel)
+    walk(path, md.dev(), own_bytes(&md), &seen, cancel)
 }
 
 /// Allocated bytes of a single entry's own inode (no recursion).
@@ -31,63 +36,33 @@ pub(crate) fn in_app_container(path: &Path) -> bool {
     has(b"/Library/Containers/") || has(b"/Library/Group Containers/")
 }
 
-/// Entries of a directory with their lstat metadata, stat'ed sequentially: parallel lstat calls in one
-/// directory contend on its lock, so walkers parallelize across subdirectories only.
-/// One directory entry, detached from its `ReadDir`. A `DirEntry` keeps the whole directory stream (its open
-/// descriptor and read buffer) alive; walkers hold a directory's entries while recursing into it, so with
-/// `DirEntry`s every open level of every parallel walk kept its stream, which dominated peak memory.
-pub(crate) struct Entry(PathBuf);
-
-impl Entry {
-    pub(crate) fn path(&self) -> PathBuf {
-        self.0.clone()
-    }
-
-    pub(crate) fn file_name(&self) -> std::ffi::OsString {
-        self.0.file_name().unwrap_or_default().to_os_string()
-    }
+/// A multiply-linked file counts the first time its (device, inode) is met.
+fn first_link(dev: u64, e: &fsenum::Ent, seen: &Seen) -> bool {
+    e.nlink <= 1 || seen.lock().unwrap_or_else(|p| p.into_inner()).insert((dev, e.ino))
 }
 
-/// Entries of `rd` with their metadata (not following symlinks). The stream is fully read and closed on return.
-pub(crate) fn stat_entries(rd: fs::ReadDir) -> Vec<(Entry, Metadata)> {
-    rd.filter_map(Result::ok)
-        .filter_map(|e| {
-            // DirEntry::metadata does not traverse symlinks on unix.
-            let m = e.metadata().ok()?;
-            Some((Entry(e.path()), m))
-        })
-        .collect()
-}
-
-fn file_bytes(md: &Metadata, seen: &Seen) -> u64 {
-    if md.nlink() > 1 && !seen.lock().unwrap().insert((md.dev(), md.ino())) {
+/// One listing per directory (a single bulk call on APFS, see [`fsenum`]); files are summed inline and
+/// subdirectories walked in parallel, except inside app containers. `own` is the directory's own allocation as
+/// its parent saw it, kept when the directory cannot be listed.
+fn walk(path: &Path, dev: u64, own: u64, seen: &Seen, cancel: &AtomicBool) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
         return 0;
     }
-    own_bytes(md)
-}
-
-/// Files of one directory are stat'ed sequentially (parallel lstat in the same directory contends on its
-/// lock); subdirectories are walked in parallel, except inside app containers.
-fn walk(path: &Path, md: &Metadata, dev: u64, seen: &Seen, cancel: &AtomicBool) -> u64 {
-    if cancel.load(Ordering::Relaxed) || md.dev() != dev {
+    let Ok(dir) = fsenum::read_dir(path, false) else { return own };
+    if dir.dev != dev {
         return 0;
     }
-    if !md.is_dir() {
-        return file_bytes(md, seen);
-    }
-    let Ok(rd) = fs::read_dir(path) else { return own_bytes(md) };
-    let mut total = own_bytes(md);
+    let mut total = dir.alloc;
     let mut dirs = Vec::new();
-    for e in rd.filter_map(Result::ok) {
-        // DirEntry::metadata does not traverse symlinks on unix.
-        let Ok(m) = e.metadata() else { continue };
-        if m.is_dir() {
-            dirs.push((e.path(), m));
-        } else if m.dev() == dev {
-            total += file_bytes(&m, seen);
+    for e in &dir.entries {
+        match e.kind {
+            fsenum::Kind::Dir if !e.mount_point => dirs.push((path.join(dir.name(e)), e.alloc)),
+            fsenum::Kind::Dir => {}
+            _ if first_link(dev, e, seen) => total += e.alloc,
+            _ => {}
         }
     }
-    let sub = |(p, m): &(std::path::PathBuf, Metadata)| walk(p, m, dev, seen, cancel);
+    let sub = |(p, own): &(PathBuf, u64)| walk(p, dev, *own, seen, cancel);
     total + if in_app_container(path) { dirs.iter().map(sub).sum::<u64>() } else { dirs.par_iter().map(sub).sum() }
 }
 

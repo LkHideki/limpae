@@ -64,31 +64,42 @@ pub fn scan_downloaded(home: &Path, min_bytes: u64, p: &Progress) -> io::Result<
 }
 
 fn walk(dir: &Path, min: u64, p: &Progress) -> Vec<(PathBuf, u64)> {
+    walk_from(dir, true, min, p)
+}
+
+fn walk_from(dir: &Path, is_root: bool, min: u64, p: &Progress) -> Vec<(PathBuf, u64)> {
     if p.cancelled() {
         return Vec::new();
     }
     p.report(dir, 0);
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let entries: Vec<_> = rd.filter_map(Result::ok).collect();
-    entries
-        .par_iter()
-        .flat_map_iter(|e| {
-            // DirEntry::metadata does not traverse symlinks on unix.
-            let Ok(md) = e.metadata() else { return Vec::new() };
-            if e.file_name().to_string_lossy().starts_with('.') {
-                return Vec::new();
-            }
-            let path = e.path();
-            if md.is_dir() {
+    let Ok(listing) = crate::fsenum::read_dir(dir, is_root) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut subdirs = Vec::new();
+    for e in &listing.entries {
+        let name = listing.name(e);
+        if name.as_encoded_bytes().starts_with(b".") {
+            continue;
+        }
+        match e.kind {
+            crate::fsenum::Kind::Dir if e.mount_point => {}
+            crate::fsenum::Kind::Dir => {
+                let path = dir.join(name);
                 let package = path
                     .extension()
                     .is_some_and(|x| PACKAGE_EXTS.contains(&x.to_string_lossy().to_lowercase().as_str()));
-                return if package { Vec::new() } else { walk(&path, min, p) };
+                if !package {
+                    subdirs.push(path);
+                }
             }
-            let bytes = own_bytes(&md);
-            if materialized(&md) && bytes >= min { vec![(path, bytes)] } else { Vec::new() }
-        })
-        .collect()
+            // Materialized: blocks on disk and not a dataless placeholder.
+            crate::fsenum::Kind::File if e.alloc > 0 && e.flags & SF_DATALESS == 0 && e.alloc >= min => {
+                out.push((dir.join(name), e.alloc));
+            }
+            _ => {}
+        }
+    }
+    out.extend(subdirs.par_iter().flat_map_iter(|d| walk_from(d, false, min, p)).collect::<Vec<_>>());
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

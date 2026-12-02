@@ -22,6 +22,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::disk::disk_info;
+use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::model::Progress;
 use crate::size::own_bytes;
 
@@ -292,12 +293,6 @@ struct Built {
     children: Vec<Built>,
 }
 
-enum Part {
-    Skip,
-    Small(u64),
-    Node(Built),
-}
-
 struct Ctx<'a> {
     dev: u64,
     small_below: u64,
@@ -309,8 +304,8 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     /// True the first time a multiply-linked file is met (always true for single links).
-    fn first_link(&self, md: &Metadata) -> bool {
-        md.nlink() <= 1 || self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert((md.dev(), md.ino()))
+    fn first_link(&self, e: &Ent) -> bool {
+        e.nlink <= 1 || self.seen.lock().unwrap_or_else(|p| p.into_inner()).insert((self.dev, e.ino))
     }
 }
 
@@ -322,48 +317,77 @@ pub fn build(root: &Path, p: &Progress) -> LensTree {
 pub fn build_with(root: &Path, p: &Progress, small_below: u64) -> LensTree {
     let md = fs::symlink_metadata(root).ok().filter(Metadata::is_dir);
     let dev = md.as_ref().map_or(0, MetadataExt::dev);
-    let built = md.map(|md| {
+    let built = md.and_then(|md| {
         let ctx = Ctx { dev, small_below, seen: Mutex::new(HashSet::new()), found: AtomicU64::new(0), p };
-        walk_dir(root, &md, &ctx)
+        walk_dir(root, md.ino(), own_bytes(&md), &ctx)
     });
     let nodes = built.map_or_else(Vec::new, |b| flatten(b, root));
     LensTree { nodes, root_path: root.to_path_buf(), dev }
 }
 
-fn walk_dir(path: &Path, md: &Metadata, ctx: &Ctx) -> Built {
-    let mut b = Built {
-        name: OsString::new(),
-        size: own_bytes(md),
-        ino: md.ino(),
-        kind: Kind::Dir,
-        items: 0,
-        children: Vec::new(),
-    };
+/// A directory node. `ino` and `own` are what the parent's listing reported, kept when the directory cannot be
+/// listed; `None` when it is on another device (a mount point the listing did not flag).
+fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
+    let mut b = Built { name: OsString::new(), size: own, ino, kind: Kind::Dir, items: 0, children: Vec::new() };
     if ctx.p.cancelled() {
-        return b;
+        return Some(b);
     }
     ctx.p.report(path, ctx.found.load(Ordering::Relaxed));
-    let Ok(rd) = fs::read_dir(path) else { return b };
-    let entries = crate::size::stat_entries(rd);
-    let parts: Vec<Part> = if crate::size::in_app_container(path) {
-        entries.iter().map(|(e, m)| classify(e, m, ctx)).collect()
-    } else {
-        entries.par_iter().map(|(e, m)| classify(e, m, ctx)).collect()
-    };
-    let (mut small_n, mut small_bytes) = (0u32, 0u64);
-    for part in parts {
-        match part {
-            Part::Skip => {}
-            Part::Small(bytes) => {
-                small_n += 1;
-                small_bytes += bytes;
-            }
-            Part::Node(n) => {
-                b.size += n.size;
-                b.items += n.items;
-                b.children.push(n);
+    let Ok(dir) = fsenum::read_dir(path, false) else { return Some(b) };
+    if dir.dev != ctx.dev {
+        return None;
+    }
+    b.size = dir.alloc;
+    // Files are classified inline (no system call left to make for them); directories are walked in parallel.
+    let (mut small_n, mut small_bytes, mut found) = (0u32, 0u64, 0u64);
+    let mut subdirs = Vec::new();
+    for e in &dir.entries {
+        match e.kind {
+            FsKind::Dir if e.mount_point => {}
+            FsKind::Dir => subdirs.push(e),
+            _ if !ctx.first_link(e) => {}
+            kind => {
+                found += e.alloc;
+                if kind == FsKind::File && e.alloc >= ctx.small_below {
+                    b.size += e.alloc;
+                    b.items += 1;
+                    let name = dir.name(e).to_os_string();
+                    b.children.push(Built {
+                        name,
+                        size: e.alloc,
+                        ino: e.ino,
+                        kind: Kind::File,
+                        items: 1,
+                        children: Vec::new(),
+                    });
+                } else {
+                    small_n += 1;
+                    small_bytes += e.alloc;
+                }
             }
         }
+    }
+    ctx.found.fetch_add(found, Ordering::Relaxed);
+    let sub = |e: &&Ent| -> Option<Built> {
+        let child = path.join(dir.name(e));
+        let mut n = if is_package(&child) {
+            let (size, items) = measure(&child, e.alloc, ctx)?;
+            Built { name: OsString::new(), size, ino: e.ino, kind: Kind::Package, items, children: Vec::new() }
+        } else {
+            walk_dir(&child, e.ino, e.alloc, ctx)?
+        };
+        n.name = dir.name(e).to_os_string();
+        Some(n)
+    };
+    let nodes: Vec<Built> = if crate::size::in_app_container(path) {
+        subdirs.iter().filter_map(sub).collect()
+    } else {
+        subdirs.par_iter().filter_map(sub).collect()
+    };
+    for n in nodes {
+        b.size += n.size;
+        b.items += n.items;
+        b.children.push(n);
     }
     if small_n > 0 {
         b.size += small_bytes;
@@ -377,73 +401,36 @@ fn walk_dir(path: &Path, md: &Metadata, ctx: &Ctx) -> Built {
             children: Vec::new(),
         });
     }
-    b
+    Some(b)
 }
 
-fn classify(e: &crate::size::Entry, md: &Metadata, ctx: &Ctx) -> Part {
-    if md.dev() != ctx.dev {
-        return Part::Skip;
-    }
-    let path = e.path();
-    if md.is_dir() {
-        if is_package(&path) {
-            let (size, items) = measure(&path, md, ctx);
-            return Part::Node(Built {
-                name: e.file_name(),
-                size,
-                ino: md.ino(),
-                kind: Kind::Package,
-                items,
-                children: Vec::new(),
-            });
-        }
-        let mut b = walk_dir(&path, md, ctx);
-        b.name = e.file_name();
-        return Part::Node(b);
-    }
-    if !ctx.first_link(md) {
-        return Part::Skip;
-    }
-    let bytes = own_bytes(md);
-    ctx.found.fetch_add(bytes, Ordering::Relaxed);
-    if md.is_file() && bytes >= ctx.small_below {
-        return Part::Node(Built {
-            name: e.file_name(),
-            size: bytes,
-            ino: md.ino(),
-            kind: Kind::File,
-            items: 1,
-            children: Vec::new(),
-        });
-    }
-    Part::Small(bytes)
-}
-
-/// Total allocated bytes and file count under a package, sharing the hard-link set with the main walk.
-fn measure(path: &Path, md: &Metadata, ctx: &Ctx) -> (u64, u32) {
+/// Total allocated bytes and file count under a package, sharing the hard-link set with the main walk. `None`
+/// when the package sits on another device.
+fn measure(path: &Path, own: u64, ctx: &Ctx) -> Option<(u64, u32)> {
     if ctx.p.cancelled() {
-        return (0, 0);
+        return Some((0, 0));
     }
-    let own = own_bytes(md);
-    let Ok(rd) = fs::read_dir(path) else { return (own, 0) };
-    let entries = crate::size::stat_entries(rd);
-    let (bytes, items) = entries
-        .par_iter()
-        .map(|(e, m)| {
-            if m.dev() != ctx.dev {
-                return (0, 0);
+    let Ok(dir) = fsenum::read_dir(path, false) else { return Some((own, 0)) };
+    if dir.dev != ctx.dev {
+        return None;
+    }
+    let (mut bytes, mut items) = (0u64, 0u32);
+    let mut subdirs = Vec::new();
+    for e in &dir.entries {
+        match e.kind {
+            FsKind::Dir if e.mount_point => {}
+            FsKind::Dir => subdirs.push(path.join(dir.name(e))),
+            _ if ctx.first_link(e) => {
+                bytes += e.alloc;
+                items += 1;
             }
-            if m.is_dir() {
-                return measure(&e.path(), m, ctx);
-            }
-            if !ctx.first_link(m) {
-                return (0, 0);
-            }
-            (own_bytes(m), 1)
-        })
-        .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            _ => {}
+        }
+    }
     ctx.found.fetch_add(bytes, Ordering::Relaxed);
-    (own + bytes, items)
+    let (sb, si) =
+        subdirs.par_iter().filter_map(|p| measure(p, 0, ctx)).reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    Some((dir.alloc + bytes + sb, items + si))
 }
 
 fn is_package(path: &Path) -> bool {

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 
 use crate::disk::disk_info;
+use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::large;
 use crate::model::{Group, Item, Policy, Progress};
-use crate::size::own_bytes;
 
 /// Directories that are a single document or library to the user; never descended into.
 const PACKAGE_EXTS: &[&str] = &[
@@ -124,20 +124,6 @@ fn is_backup_volume(root: &Path) -> bool {
         .any(|m| fs::symlink_metadata(root.join(m)).is_ok())
 }
 
-/// iCloud placeholder (`SF_DATALESS`): reading it would download it.
-fn is_dataless(md: &Metadata) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::macos::fs::MetadataExt as _;
-        md.st_flags() & 0x4000_0000 != 0
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = md;
-        false
-    }
-}
-
 /// Whether `name` directly under the walk root must be skipped.
 fn skip_top_level(name: &str, volume: bool) -> bool {
     name == "Library" || (volume && VOLUME_RESERVED.contains(&name))
@@ -145,27 +131,24 @@ fn skip_top_level(name: &str, volume: bool) -> bool {
 
 /// Regular files under `root` that satisfy `accept`, with the `large.rs` rules: parallel, no symlinks, one device,
 /// no hidden entries, no packages, no top-level `Library`. Cancelled → whatever was found so far (callers check).
-fn walk_files(
-    root: &Path,
-    skip_top: bool,
-    accept: &(dyn Fn(&Path, &Metadata) -> bool + Sync),
-    p: &Progress,
-) -> Vec<Cand> {
+fn walk_files(root: &Path, skip_top: bool, accept: &(dyn Fn(&Path, &Ent) -> bool + Sync), p: &Progress) -> Vec<Cand> {
     let Ok(md) = fs::metadata(root) else { return Vec::new() };
     let volume = is_volume_root(root);
     if volume && is_backup_volume(root) {
         return Vec::new();
     }
     let found = AtomicU64::new(0);
-    walk_dir(root, skip_top, volume, md.dev(), accept, &found, p)
+    walk_dir(root, true, skip_top, volume, md.dev(), accept, &found, p)
 }
 
+#[allow(clippy::too_many_arguments, reason = "one recursive walker; a context struct would only rename them")]
 fn walk_dir(
     dir: &Path,
+    is_root: bool,
     top: bool,
     volume: bool,
     dev: u64,
-    accept: &(dyn Fn(&Path, &Metadata) -> bool + Sync),
+    accept: &(dyn Fn(&Path, &Ent) -> bool + Sync),
     found: &AtomicU64,
     p: &Progress,
 ) -> Vec<Cand> {
@@ -173,31 +156,38 @@ fn walk_dir(
         return Vec::new();
     }
     p.report(dir, found.load(Ordering::Relaxed));
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
-    let entries = crate::size::stat_entries(rd);
-    entries
-        .par_iter()
-        .flat_map_iter(|(e, md)| {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if md.dev() != dev || name.starts_with('.') || (top && skip_top_level(&name, volume)) {
-                return Vec::new();
+    let Ok(listing) = fsenum::read_dir(dir, is_root) else { return Vec::new() };
+    if listing.dev != dev {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut subdirs = Vec::new();
+    let mut bytes = 0u64;
+    for e in &listing.entries {
+        let name = listing.name(e);
+        if name.as_encoded_bytes().starts_with(b".") || (top && skip_top_level(&name.to_string_lossy(), volume)) {
+            continue;
+        }
+        let path = dir.join(name);
+        match e.kind {
+            FsKind::Dir if e.mount_point || is_package(&path) => {}
+            FsKind::Dir => subdirs.push(path),
+            // A dataless iCloud placeholder would be downloaded by reading it.
+            FsKind::File if e.flags & fsenum::SF_DATALESS == 0 && accept(&path, e) => {
+                bytes += e.alloc;
+                out.push(Cand { path, alloc: e.alloc, len: e.len, dev, ino: e.ino, mtime: e.mtime });
             }
-            let path = e.path();
-            if md.is_dir() {
-                if is_package(&path) {
-                    return Vec::new();
-                }
-                return walk_dir(&path, false, volume, dev, accept, found, p);
-            }
-            if !md.is_file() || is_dataless(md) || !accept(&path, md) {
-                return Vec::new();
-            }
-            let alloc = own_bytes(md);
-            found.fetch_add(alloc, Ordering::Relaxed);
-            vec![Cand { path, alloc, len: md.len(), dev: md.dev(), ino: md.ino(), mtime: md.mtime() }]
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    found.fetch_add(bytes, Ordering::Relaxed);
+    out.extend(
+        subdirs
+            .par_iter()
+            .flat_map_iter(|d| walk_dir(d, false, false, volume, dev, accept, found, p))
+            .collect::<Vec<_>>(),
+    );
+    out
 }
 
 /// Keeps one path per inode: hard links of the same file are one file, not duplicates.
@@ -316,7 +306,7 @@ fn pick_original(set: &[Cand]) -> usize {
 /// Sets of byte-identical files of at least `min_bytes` allocated under `root`, one [`Group`] per set (`dup-<n>`),
 /// largest reclaimable space first. The suggested original is the first item, noted "Original sugerido".
 pub fn duplicates(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
-    let cands = dedup_inodes(walk_files(root, true, &|_, md| own_bytes(md) >= min_bytes, p));
+    let cands = dedup_inodes(walk_files(root, true, &|_, e| e.alloc >= min_bytes, p));
     if p.cancelled() {
         return Vec::new();
     }
@@ -420,7 +410,7 @@ fn cluster(hashes: &[u64]) -> Vec<Vec<usize>> {
 /// The first item is the suggested keeper (most pixels, then newest), noted "Melhor qualidade". Runs ImageIO, so
 /// call it off the main thread.
 pub fn similar_images(root: &Path, p: &Progress) -> Vec<Group> {
-    let is_image = |path: &Path, md: &Metadata| own_bytes(md) > IMAGE_MIN_BYTES && is_image_path(path);
+    let is_image = |path: &Path, e: &Ent| e.alloc > IMAGE_MIN_BYTES && is_image_path(path);
     let mut cands = dedup_inodes(walk_files(root, true, &is_image, p));
     if p.cancelled() {
         return Vec::new();
@@ -701,7 +691,7 @@ pub fn downloads(home: &Path, p: &Progress) -> Vec<Group> {
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return Vec::new();
     }
-    let files = walk_files(&dir, false, &|_, md| own_bytes(md) > 0, p);
+    let files = walk_files(&dir, false, &|_, e| e.alloc > 0, p);
     if p.cancelled() {
         return Vec::new();
     }
@@ -1191,7 +1181,7 @@ mod tests {
     fn real_home_timing() {
         let home = std::env::home_dir().unwrap();
         let t = std::time::Instant::now();
-        let walked = walk_files(&home, true, &|_, md| own_bytes(md) >= 100_000, &Progress::silent());
+        let walked = walk_files(&home, true, &|_, e| e.alloc >= 100_000, &Progress::silent());
         println!("walk only: {:?}, {} candidates", t.elapsed(), walked.len());
         let t = std::time::Instant::now();
         let dups = duplicates(&home, 100_000, &Progress::silent());

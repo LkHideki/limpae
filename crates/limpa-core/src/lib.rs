@@ -11,6 +11,7 @@ pub mod clutter;
 pub mod disk;
 pub mod errors;
 pub mod fda;
+pub mod fsenum;
 pub mod guard;
 pub mod health;
 pub mod junk;
