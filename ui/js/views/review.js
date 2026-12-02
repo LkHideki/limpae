@@ -141,10 +141,19 @@ export function createReview({ result, sel, mod, title, subtitle, actionLabel, s
   } }, t('Simular')) : null;
 
   const sorter = () => (st.sort === 'size' ? (a, b) => b.size - a.size : (a, b) => cmp(a.name, b.name));
+  // A selection click re-renders the group column and the open list; with thousands of items the filter + sort
+  // dominated that. The result is kept per group until the search, the sort or the group's items change (rows are
+  // only ever removed, by splice or by a new array, so the array and its length identify the content).
+  const visibleMemo = new WeakMap();
   const visible = (g) => {
+    const key = st.q + '\0' + st.sort;
+    const hit = visibleMemo.get(g);
+    if (hit && hit.key === key && hit.items === g.items && hit.n === g.items.length) return hit.list;
     const q = st.q.trim().toLowerCase();
     const items = q ? g.items.filter((i) => i.name.toLowerCase().includes(q) || i.path.toLowerCase().includes(q)) : g.items;
-    return [...items].sort(sorter());
+    const list = [...items].sort(sorter());
+    visibleMemo.set(g, { key, items: g.items, n: g.items.length, list });
+    return list;
   };
   // With a search active, the group checkbox reads and toggles only the rows the search shows (like ⌘A and
   // the Select menu): checking it never queues items the user cannot see.
