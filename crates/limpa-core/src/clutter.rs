@@ -210,22 +210,28 @@ fn hash_file(path: &Path, limit: Option<u64>, p: &Progress) -> Option<[u8; 32]> 
     if !f.metadata().ok()?.is_file() {
         return None;
     }
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; READ_CHUNK];
-    let mut left = limit.unwrap_or(u64::MAX);
-    while left > 0 {
-        if p.cancelled() {
-            return None;
-        }
-        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let n = f.read(&mut buf[..want]).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        left -= n as u64;
+    // One read buffer per thread: thousands of files are hashed, and a fresh zeroed buffer each time costs page
+    // faults for every file.
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; READ_CHUNK]);
     }
-    Some(*hasher.finalize().as_bytes())
+    BUF.with_borrow_mut(|buf| {
+        let mut hasher = blake3::Hasher::new();
+        let mut left = limit.unwrap_or(u64::MAX);
+        while left > 0 {
+            if p.cancelled() {
+                return None;
+            }
+            let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = f.read(&mut buf[..want]).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            left -= n as u64;
+        }
+        Some(*hasher.finalize().as_bytes())
+    })
 }
 
 /// Splits `cands` (all with equal length) into sets of byte-identical files: head hash first, then full hash.
