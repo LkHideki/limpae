@@ -137,6 +137,9 @@ pub struct Ownership {
     pub embedded_ids: HashSet<String>,
     /// App groups declared in the app's signed entitlements.
     pub app_groups: HashSet<String>,
+    /// Team id of a signature that verifies against Apple's anchor; `None` for ad-hoc, self-signed, unsigned or
+    /// broken signatures. Only then do declared groups prove anything: anyone can ad-hoc sign any entitlements.
+    pub team_id: Option<String>,
 }
 
 /// Reads the app's embedded bundles and signed entitlements (one `codesign` call, a few ms). Only components
@@ -145,7 +148,8 @@ pub struct Ownership {
 pub fn ownership(app: &AppInfo) -> Ownership {
     let prefix = format!("{}.", app.bundle_id);
     let embedded_ids = embedded_bundle_ids(&app.path).into_iter().filter(|id| id.starts_with(&prefix)).collect();
-    Ownership { embedded_ids, app_groups: entitlement_groups(&app.path) }
+    let (app_groups, team_id) = entitlement_groups(&app.path);
+    Ownership { embedded_ids, app_groups, team_id }
 }
 
 const EMBEDDED_EXTS: &[&str] = &["app", "appex", "xpc", "systemextension"];
@@ -187,21 +191,38 @@ fn embedded_bundle_ids(app: &Path) -> HashSet<String> {
     out
 }
 
-/// `com.apple.security.application-groups` from the code signature; empty when unsigned, unreadable, or when
-/// `codesign` does not answer in time (a bundle on a hung volume must not freeze the scan thread).
-fn entitlement_groups(app: &Path) -> HashSet<String> {
+/// `com.apple.security.application-groups` from the code signature (empty when unsigned, unreadable, or when
+/// `codesign` does not answer in time: a bundle on a hung volume must not freeze the scan thread), plus the team id
+/// of a signature that chains to Apple. The verification runs only when groups are declared.
+fn entitlement_groups(app: &Path) -> (HashSet<String>, Option<String>) {
     const CODESIGN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-    let args = [OsStr::new("-d"), OsStr::new("--entitlements"), OsStr::new("-"), OsStr::new("--xml"), app.as_os_str()];
+    let os = OsStr::new;
+    let args = [os("-d"), os("-v"), os("--entitlements"), os("-"), os("--xml"), os("--"), app.as_os_str()];
     let Some(out) = crate::security::run_capture("/usr/bin/codesign", &args, CODESIGN_TIMEOUT) else {
-        return HashSet::new();
+        return (HashSet::new(), None);
     };
-    plist::Value::from_reader_xml(out.stdout.as_bytes())
+    let groups: HashSet<String> = plist::Value::from_reader_xml(out.stdout.as_bytes())
         .ok()
         .and_then(|v| v.into_dictionary())
         .and_then(|mut d| d.remove("com.apple.security.application-groups"))
         .and_then(|v| v.into_array())
         .map(|a| a.into_iter().filter_map(|v| v.into_string()).collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if groups.is_empty() {
+        return (groups, None);
+    }
+    let team = out
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .filter(|t| t.len() == 10 && t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+        .map(str::to_owned);
+    let anchored = team.is_some() && {
+        let verify = [os("--verify"), os("-R=anchor apple generic"), os("--"), app.as_os_str()];
+        crate::security::run_capture("/usr/bin/codesign", &verify, CODESIGN_TIMEOUT).is_some_and(|c| c.ok)
+    };
+    (groups, team.filter(|_| anchored))
 }
 
 /// Locations macOS frameworks key by bundle id: (folder in ~/Library, suffix, label shown to the user).
@@ -229,6 +250,7 @@ const NOTE_AGENT_OUTSIDE: &str = "O agente executa um programa fora do app";
 const NOTE_AGENT_UNREADABLE: &str = "Não foi possível ler o agente";
 const NOTE_GROUP_UNDECLARED: &str = "Grupo não declarado pelo app";
 const NOTE_GROUP_SHARED: &str = "Grupo do fornecedor, pode ser compartilhado";
+const NOTE_GROUP_UNVERIFIED: &str = "Grupo declarado sem assinatura verificada";
 const NOTE_ID_NOT_REVERSE_DNS: &str = "O identificador do app não é um domínio reverso";
 
 /// How sure we are that a path belongs to the app being uninstalled.
@@ -337,8 +359,12 @@ fn candidates(lib: &Path, app: &AppInfo, own: &Ownership, other_app: &dyn Fn(&st
         let name = file_name_str(&path);
         let named_after_app = name.ends_with(&team_suffix) || name == group_exact;
         let declared = own.app_groups.contains(&name);
+        // A team-prefixed group must carry the team of the app's Apple-anchored signature; `group.<id>` only needs
+        // that signature to exist.
+        let verified = own.team_id.as_ref().is_some_and(|t| name == group_exact || name.starts_with(&format!("{t}.")));
         let evidence = match (named_after_app, declared) {
-            (true, true) => Evidence::Confirmed,
+            (true, true) if verified => Evidence::Confirmed,
+            (true, true) => Evidence::Weak(NOTE_GROUP_UNVERIFIED),
             (true, false) => Evidence::Weak(NOTE_GROUP_UNDECLARED),
             (false, true) => Evidence::Weak(NOTE_GROUP_SHARED),
             (false, false) => continue,
@@ -711,10 +737,21 @@ mod tests {
         {
             touch(&g.join(n).join("x"), 10);
         }
-        let own = Ownership {
+        let mut own = Ownership {
             app_groups: ["TEAM123.com.acme.foo".into(), "TEAM123.shared".into()].into(),
+            team_id: Some("TEAM123".into()),
             ..Default::default()
         };
+        // Without an Apple-anchored signature (ad-hoc, self-signed) declared groups prove nothing.
+        own.team_id = None;
+        let unverified = leftovers_with(&home, &app_info("Q", id), &own, &|_| false);
+        assert!(selected(&home, &unverified).is_empty());
+        let foo = by_path(&home, &unverified, "Library/Group Containers/TEAM123.com.acme.foo");
+        assert_eq!(foo.note.as_deref(), Some(NOTE_GROUP_UNVERIFIED));
+        // Signed by another team than the group's prefix: not ours either.
+        own.team_id = Some("OTHER99999".into());
+        assert!(selected(&home, &leftovers_with(&home, &app_info("Q", id), &own, &|_| false)).is_empty());
+        own.team_id = Some("TEAM123".into());
         let items = leftovers_with(&home, &app_info("Q", id), &own, &|_| false);
         assert_eq!(selected(&home, &items), ["Library/Group Containers/TEAM123.com.acme.foo"]);
         assert_eq!(
