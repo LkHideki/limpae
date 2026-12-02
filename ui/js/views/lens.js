@@ -235,7 +235,7 @@ export function enter(ctx) {
     };
     drawRoots();
     st.show(h('h1', { class: 'h1' }, t('Mapa do Disco')),
-      h('p', { class: 'sub' }, t('Veja o que ocupa espaço no Mac em um mapa de bolhas e escolha o que mover para o Lixo.')),
+      h('p', { class: 'sub' }, t('Veja o que ocupa espaço no Mac em anel, bolhas ou distribuição de tamanhos e escolha o que mover para o Lixo.')),
       h('p', { class: 'lens-lead' }, t('Analisar')), pick,
       S.cur && S.phase === 'idle' && S.hasMap ? h('div', { class: 'row-actions', style: 'margin-top:18px' }, h('button', { class: 'btn sm', type: 'button', onClick: () => { S.phase = 'map'; render(); } }, t('Voltar ao mapa'))) : null);
     ctx.setDock({ label: t('Analisar'), mod: 'lens', disabled: !S.roots, onClick: scan });
@@ -643,7 +643,8 @@ export function enter(ctx) {
     const empty = h('div', { class: 'map-empty', hidden: true }, t('Nada para mostrar aqui.'));
     const mapEl = h('div', { class: 'lens-map' }, layer, sunHost, empty);
     const distHost = h('div', { class: 'dist-host', hidden: true });
-    mapEl.addEventListener('dblclick', (e) => { if (e.target === mapEl) goUp(); });
+    // Bubbles only: in the ring the first click already drills, so a second click would land here and go up.
+    mapEl.addEventListener('dblclick', (e) => { if (e.target === mapEl && S.view === 'bubbles') goUp(); });
 
     const backBtn = h('button', { class: 'nav-arrow', type: 'button', 'aria-label': t('Voltar'), title: t('Voltar') + ' (⌘[)', onClick: goBack }, icon('back', 16));
     const fwdBtn = h('button', { class: 'nav-arrow fwd', type: 'button', 'aria-label': t('Avançar'), title: t('Avançar') + ' (⌘])', onClick: goFwd }, icon('back', 16));
@@ -666,6 +667,7 @@ export function enter(ctx) {
       const tg = e.target;
       if (tg instanceof HTMLInputElement || tg instanceof HTMLTextAreaElement || S.view === 'dist') return;
       if (e.key === 'Backspace' || (e.metaKey && e.key === 'ArrowUp')) { e.preventDefault(); goUp(); }
+      else if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.defaultPrevented) { e.preventDefault(); goUp(); }
       else if (e.metaKey && e.key === '[') { e.preventDefault(); goBack(); }
       else if (e.metaKey && e.key === ']') { e.preventDefault(); goFwd(); }
     });

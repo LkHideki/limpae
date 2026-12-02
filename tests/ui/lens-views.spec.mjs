@@ -106,6 +106,31 @@ test.describe('Disk Map views', () => {
     await expect(page.locator('.ln-row[data-id="6"]').getByRole('checkbox')).toHaveAttribute('aria-checked', 'true');
   });
 
+  test.describe('with animations on', () => {
+    test.use({ reducedMotion: 'no-preference' });
+    test('double-clicking a folder segment below the root opens it, it does not go up', async ({ page }) => {
+      await openLens(page);
+      await segByLabel(page, 'Projects').dispatchEvent('click');
+      await expect(page.locator('.crumb.cur')).toHaveText('Projects');
+      await expect(segByLabel(page, 'app')).toBeVisible();
+      await page.waitForTimeout(600); // let the enter animation finish so the hit test is stable
+      // A real double-click on a point that really belongs to the segment (hit-tested, not the bounding-box centre).
+      const pt = await segByLabel(page, 'app').evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        for (let i = 1; i < 40; i++) for (let j = 1; j < 40; j++) {
+          const x = r.left + (r.width * i) / 40, y = r.top + (r.height * j) / 40;
+          if (document.elementFromPoint(x, y) === el) return { x, y };
+        }
+        return null;
+      });
+      expect(pt).not.toBeNull();
+      await page.mouse.dblclick(pt.x, pt.y);
+      await expect(page.locator('.crumb.cur')).toHaveText('app');
+      await page.waitForTimeout(400);
+      await expect(page.locator('.crumb.cur')).toHaveText('app');
+    });
+  });
+
   test('the chosen view survives drilling', async ({ page }) => {
     await openLens(page);
     await page.getByRole('button', { name: en('Bolhas'), exact: true }).click();

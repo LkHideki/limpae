@@ -12,7 +12,7 @@ export default {
   'Local para analisar': { en: 'Location to scan', id: 'Lokasi yang akan dipindai' },
   'Lendo os locais…': { en: 'Reading locations…', id: 'Membaca lokasi…' },
   '{used} de {total} usados': { en: '{used} of {total} used', id: '{used} dari {total} terpakai' },
-  'Veja o que ocupa espaço no Mac em um mapa de bolhas e escolha o que mover para o Lixo.': { en: 'See what takes up space on your Mac in a bubble map and choose what to move to the Trash.', id: 'Lihat apa yang memakai ruang di Mac Anda dalam peta gelembung dan pilih apa yang akan dipindahkan ke Tempat Sampah.' },
+  'Veja o que ocupa espaço no Mac em anel, bolhas ou distribuição de tamanhos e escolha o que mover para o Lixo.': { en: 'See what takes up space on your Mac as a ring, bubbles or a size distribution and choose what to move to the Trash.', id: 'Lihat apa yang memakai ruang di Mac Anda dalam cincin, gelembung, atau distribusi ukuran dan pilih apa yang akan dipindahkan ke Tempat Sampah.' },
   'Analisar': { en: 'Scan', id: 'Pindai' },
   'Voltar ao mapa': { en: 'Back to map', id: 'Kembali ke peta' },
   'Não foi possível ler os locais.': { en: 'Couldn’t read the locations.', id: 'Tidak dapat membaca lokasi.' },

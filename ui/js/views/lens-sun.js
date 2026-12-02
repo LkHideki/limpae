@@ -162,7 +162,7 @@ export function createSun(host, o) {
       top.map((x) => h('span', { role: 'listitem' }, h('i', { class: 'sun-sw', style: `background:${HUES[x.branch % HUES.length]}` }), h('b', null, o.name(x.n)), h('small', null, sharePct(x.size / total)))),
       all.some((x) => x.depth === 1 && x.n && x.n.kind !== 'dir') ? h('span', { role: 'listitem' }, h('i', { class: 'sun-sw', style: `background:${NEUTRAL}` }), h('b', null, t('Arquivos'))) : null);
 
-    tip = h('div', { class: 'sun-tip', role: 'status', 'aria-live': 'polite', hidden: true });
+    tip = h('div', { class: 'sun-tip', 'aria-hidden': 'true', hidden: true });
     host.classList.toggle('sun-empty', !cur.children.length);
     mount(host, svg, legend, tip, h('div', { class: 'sun-none', hidden: cur.children.length > 0 }, t('Esta pasta está vazia.')));
     tipHost = host;
@@ -207,15 +207,14 @@ export function createSun(host, o) {
     el.addEventListener('focus', () => { for (const x of all) x.el.setAttribute('tabindex', x === sg ? '0' : '-1'); });
     el.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (!n) return;
+      if (!n || e.detail > 1) return;
       if (n.drillable) o.onDrill(n); else if (n.selectable) o.onToggle(n);
     });
     if (n) el.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); o.onMenu(n, { x: e.clientX, y: e.clientY }, null, el); });
     el.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); move(sg, e.key === 'ArrowRight' ? 1 : -1); }
       else if (e.key === 'ArrowDown') { e.preventDefault(); const c = all.find((x) => x.parent === sg); if (c) c.el.focus(); }
-      else if (e.key === 'ArrowUp') { e.preventDefault(); if (sg.parent) sg.parent.el.focus(); else if (center) center.focus(); }
-      else if (e.key === 'Escape') { if (o.up) { e.preventDefault(); e.stopPropagation(); o.onUp(); } }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); if (sg.parent) sg.parent.el.focus(); else if (o.up && center) center.focus(); }
       else if (!n) return;
       else if (e.key === 'Enter') { e.preventDefault(); if (n.drillable) o.onDrill(n); else if (n.selectable) o.onToggle(n); }
       else if (e.key === ' ') { e.preventDefault(); if ((e.shiftKey || !o.canPreview(n)) && n.selectable) o.onToggle(n); else if (o.canPreview(n)) o.onPreview(n); }
