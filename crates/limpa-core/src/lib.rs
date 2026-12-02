@@ -20,6 +20,7 @@ pub mod lens;
 pub mod log;
 pub mod model;
 pub mod perf;
+pub mod plistio;
 pub mod remove;
 pub mod running;
 pub mod security;

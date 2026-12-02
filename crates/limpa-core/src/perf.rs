@@ -228,7 +228,7 @@ fn parse_plist_file(path: &Path, scope: Scope) -> Parsed {
         run_at_load: false,
         keep_alive: false,
     };
-    let Some(v) = plist::Value::from_file(path).ok() else { return p };
+    let Some(v) = crate::plistio::value(path) else { return p };
     let Some(d) = v.as_dictionary() else { return p };
     let Some(label) = d.get("Label").and_then(|l| l.as_string()) else { return p };
     p.readable = true;
@@ -265,7 +265,7 @@ fn outer_app(path: &Path) -> Option<PathBuf> {
 fn owner_of(program: Option<&Path>, args: &[String]) -> Option<AppRef> {
     let candidates = program.map(Path::to_path_buf).into_iter().chain(args.iter().map(PathBuf::from));
     let bundle = candidates.filter(|p| p.is_absolute()).find_map(|p| outer_app(&p))?;
-    let info = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok();
+    let info = crate::plistio::value(&bundle.join("Contents/Info.plist"));
     let get = |key: &str| {
         info.as_ref()
             .and_then(|v| v.as_dictionary())

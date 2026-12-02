@@ -286,7 +286,8 @@ fn local_models(home: &Path, out: &mut Vec<Candidate>) {
 }
 
 /// `~/Library/Preferences/*.plist` regular files that no longer parse. Files changed in the last minute are left
-/// alone: cfprefsd may be writing them.
+/// alone: cfprefsd may be writing them. The `plist` crate is stricter than CoreFoundation, so a file it rejects
+/// counts as broken only when `plutil -lint` (CoreFoundation's own parser) rejects it too.
 fn broken_prefs(home: &Path, out: &mut Vec<Candidate>) {
     let now = SystemTime::now();
     let found: Vec<PathBuf> = children(&home.join("Library/Preferences"))
@@ -294,10 +295,21 @@ fn broken_prefs(home: &Path, out: &mut Vec<Candidate>) {
         .filter(|p| p.extension().is_some_and(|e| e == "plist"))
         .filter(|p| {
             let Ok(md) = fs::symlink_metadata(p) else { return false };
-            md.is_file() && md.len() <= MAX_PLIST_BYTES && settled(&md, now) && plist::Value::from_file(p).is_err()
+            md.is_file()
+                && md.len() <= MAX_PLIST_BYTES
+                && settled(&md, now)
+                && matches!(crate::plistio::read(p), Err(crate::plistio::PlistError::Parse(_)))
+                && corefoundation_rejects(p)
         })
         .collect();
     out.extend(found.into_iter().map(|p| Candidate::trash(p, BROKEN_PREFS)));
+}
+
+/// `plutil -lint` exits non-zero for a file CoreFoundation cannot read. Anything else (no answer, cannot run) keeps
+/// the file: a preference is only offered for removal on positive proof that it is broken.
+fn corefoundation_rejects(path: &Path) -> bool {
+    let args = [std::ffi::OsStr::new("-lint"), std::ffi::OsStr::new("--"), path.as_os_str()];
+    crate::security::run_capture("/usr/bin/plutil", &args, std::time::Duration::from_secs(5)).is_some_and(|c| !c.ok)
 }
 
 /// Modified at least [`PREFS_SETTLE`] ago. An unreadable or future mtime counts as not settled.
@@ -313,7 +325,7 @@ fn broken_login_items(home: &Path, out: &mut Vec<Candidate>) {
             continue;
         }
         let Some(exe) = launch_executable(&path) else { continue };
-        if exe.is_absolute() && !exe.starts_with("/Volumes") && fs::symlink_metadata(&exe).is_err() {
+        if exe.is_absolute() && !exe.starts_with("/Volumes") && crate::plistio::is_missing(&exe) {
             let note = format!("Executável ausente: {}", exe.display());
             out.push(Candidate::trash(path, BROKEN_LOGIN_ITEMS).noted(note));
         }
@@ -321,7 +333,7 @@ fn broken_login_items(home: &Path, out: &mut Vec<Candidate>) {
 }
 
 fn launch_executable(plist_path: &Path) -> Option<PathBuf> {
-    let value = plist::Value::from_file(plist_path).ok()?;
+    let value = crate::plistio::value(plist_path)?;
     let dict = value.as_dictionary()?;
     let program = dict.get("Program").and_then(plist::Value::as_string).filter(|s| !s.is_empty());
     let first = || dict.get("ProgramArguments")?.as_array()?.first()?.as_string().filter(|s| !s.is_empty());
@@ -335,9 +347,7 @@ fn ios_backups(home: &Path, out: &mut Vec<Candidate>) {
     let found: Vec<(Candidate, String, i64)> = real_dirs(&root)
         .into_iter()
         .map(|path| {
-            let info = fs::File::open(path.join("Info.plist"))
-                .ok()
-                .and_then(|f| plist::Value::from_reader(std::io::BufReader::new(f)).ok());
+            let info = crate::plistio::value(&path.join("Info.plist"));
             let dict = info.as_ref().and_then(plist::Value::as_dictionary);
             let device = dict.and_then(|d| d.get("Device Name")).and_then(plist::Value::as_string).map(str::to_string);
             let date = dict.and_then(|d| d.get("Last Backup Date")).and_then(plist::Value::as_date).map(unix_secs);
@@ -750,7 +760,15 @@ mod tests {
         write_plist(&la.join("unmounted.plist"), vec![("ProgramArguments", args("/Volumes/Gone/bin"))]);
         not_a_plist(&la.join("garbage.plist"));
         write(&la.join("readme.txt"), KB64);
+        // A program inside a folder this process cannot search (EACCES) is unknown, not missing.
+        let locked = home.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        let hidden = locked.join("bin");
+        write_plist(&la.join("unreadable.plist"), vec![("Program", s(hidden.to_str().unwrap()))]);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let groups = scan(&home, &[]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         let g = group(&groups, "broken_login_items");
         let mut got = names(g);
         got.sort_unstable();

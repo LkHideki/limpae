@@ -767,7 +767,7 @@ pub fn feed_of(app: &AppInfo) -> Option<Feed> {
     if store_of(app) == STORE_APP_STORE {
         return None;
     }
-    let value = plist::Value::from_file(app.path.join("Contents/Info.plist")).ok()?;
+    let value = crate::plistio::value(&app.path.join("Contents/Info.plist"))?;
     let dict = value.as_dictionary()?;
     let text = |k: &str| dict.get(k).and_then(|v| v.as_string()).and_then(nonempty);
     Some(Feed {

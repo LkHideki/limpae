@@ -197,8 +197,7 @@ pub fn revoke(service: &str, bundle_id: &str) -> Result<(), String> {
 /// Installed app for a bundle id: (display name, `.app` path). Uses LaunchServices.
 pub fn resolve_app(bundle_id: &str) -> Option<(String, PathBuf)> {
     let path = app_path(bundle_id)?;
-    let name = plist::Value::from_file(path.join("Contents/Info.plist"))
-        .ok()
+    let name = crate::plistio::value(&path.join("Contents/Info.plist"))
         .and_then(|v| {
             let d = v.into_dictionary()?;
             ["CFBundleDisplayName", "CFBundleName"].iter().find_map(|k| {

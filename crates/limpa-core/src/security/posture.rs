@@ -172,7 +172,7 @@ pub struct XProtectInfo {
 
 pub fn read_xprotect(primary: &Path, fallback: &Path) -> Option<XProtectInfo> {
     [primary, fallback].into_iter().find_map(|p| {
-        let value = plist::Value::from_file(p).ok()?;
+        let value = crate::plistio::value(p)?;
         let version = value.as_dictionary()?.get("CFBundleShortVersionString")?.as_string()?.trim().to_owned();
         if version.is_empty() {
             return None;
@@ -215,7 +215,7 @@ pub fn read_update_prefs(path: &Path) -> Option<UpdatePrefs> {
     if !path.exists() {
         return Some(UpdatePrefs::default());
     }
-    let value = plist::Value::from_file(path).ok()?;
+    let value = crate::plistio::value(path)?;
     Some(parse_update_prefs(value.as_dictionary()?))
 }
 

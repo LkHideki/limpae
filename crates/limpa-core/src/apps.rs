@@ -77,7 +77,7 @@ struct Meta {
 }
 
 fn read_meta(app: &Path) -> Option<Meta> {
-    let value = plist::Value::from_file(app.join("Contents/Info.plist")).ok()?;
+    let value = crate::plistio::value(&app.join("Contents/Info.plist"))?;
     let dict = value.as_dictionary()?;
     let text = |key: &str| dict.get(key).and_then(|v| v.as_string()).map(str::trim).filter(|s| !s.is_empty());
     let bundle_id = text("CFBundleIdentifier")?.to_owned();
@@ -173,7 +173,7 @@ fn embedded_bundle_ids(app: &Path) -> HashSet<String> {
                 continue;
             }
             if path.extension().is_some_and(|x| EMBEDDED_EXTS.iter().any(|k| x == *k)) {
-                let info = plist::Value::from_file(path.join("Contents/Info.plist")).ok();
+                let info = crate::plistio::value(&path.join("Contents/Info.plist"));
                 if let Some(id) = info.as_ref().and_then(|v| v.as_dictionary()?.get("CFBundleIdentifier")?.as_string())
                 {
                     out.insert(id.to_string());
@@ -248,7 +248,7 @@ struct Candidate {
 
 /// `Program` / `ProgramArguments[0]` of a launch agent plist.
 fn agent_program(plist_path: &Path) -> Option<Option<PathBuf>> {
-    let v = plist::Value::from_file(plist_path).ok()?;
+    let v = crate::plistio::value(plist_path)?;
     let d = v.as_dictionary()?;
     let first = || d.get("ProgramArguments")?.as_array()?.first()?.as_string();
     Some(d.get("Program").and_then(|p| p.as_string()).or_else(first).map(PathBuf::from))
@@ -258,7 +258,10 @@ fn agent_program(plist_path: &Path) -> Option<Option<PathBuf>> {
 fn agent_evidence(plist_path: &Path, app: &Path) -> Evidence {
     match agent_program(plist_path) {
         None => Evidence::Weak(NOTE_AGENT_UNREADABLE),
-        Some(Some(prog)) if prog.starts_with(app) || fs::symlink_metadata(&prog).is_err() => Evidence::Confirmed,
+        // Gone means ENOENT: a program this process merely cannot see (TCC, a locked volume) proves nothing.
+        Some(Some(prog)) if prog.is_absolute() && (prog.starts_with(app) || crate::plistio::is_missing(&prog)) => {
+            Evidence::Confirmed
+        }
         Some(Some(_)) => Evidence::Weak(NOTE_AGENT_OUTSIDE),
         Some(None) => Evidence::Weak(NOTE_AGENT_UNREADABLE),
     }
