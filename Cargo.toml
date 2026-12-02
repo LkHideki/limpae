@@ -13,3 +13,9 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Build scripts and proc macros run only on the build machine and are never shipped. Stripping them gains nothing,
+# and with the ld of Xcode 27 (ld-27106) a stripped proc-macro dylib fails to load ("mis-aligned LINKEDIT string
+# pool"), breaking release builds.
+[profile.release.build-override]
+strip = false
