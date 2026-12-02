@@ -135,10 +135,11 @@ pub const EXCLUDED: &str = "está na sua lista de ignorados";
 
 /// Whether removing `item` (resolved to `real`) would touch an ignored path: the item is inside one, or one is
 /// inside the item (deleting a folder deletes what it holds).
+/// Compared without ASCII case too: on a case-insensitive volume `Caches/keep` and `Caches/Keep` are one folder, and
+/// refusing a same-named folder on a case-sensitive volume errs on the safe side.
 fn touches_excluded(item: &Item, real: &Path, excluded: &[PathBuf]) -> bool {
-    excluded
-        .iter()
-        .any(|e| real.starts_with(e) || item.path.starts_with(e) || e.starts_with(real) || e.starts_with(&item.path))
+    use crate::guard::starts_with_nocase as within;
+    excluded.iter().any(|e| within(real, e) || within(&item.path, e) || within(e, real) || within(e, &item.path))
 }
 
 /// All the checks a removal makes before acting, in order: Guard, file identity, ignore list.
@@ -667,6 +668,24 @@ mod tests {
         assert!(out[2].ok);
         assert!(a.join("a").exists() && b.join("keep").exists());
         assert_eq!(preflight(&items[..1], &f.guard, false, &excluded)[0].error.as_deref(), Some(EXCLUDED));
+    }
+
+    #[test]
+    fn ignored_paths_match_whatever_the_case() {
+        let f = fixture();
+        let a = f.cache_dir("com.a");
+        fs::create_dir_all(a.join("Keep")).unwrap();
+        let excluded = vec![a.join("Keep")];
+        let lexical = a.join("keep"); // the same folder on a case-insensitive volume
+        let case_insensitive = lexical.exists();
+        let items = vec![f.item(lexical, f.junk())];
+        let opts = RemoveOptions { excluded: &excluded, ..Default::default() };
+        let out = remove_items_with(&items, &f.guard, &SystemRemover, &f.log, opts);
+        assert!(!out[0].ok);
+        if case_insensitive {
+            assert_eq!(out[0].error.as_deref(), Some(EXCLUDED));
+        }
+        assert!(a.join("Keep").exists());
     }
 
     #[test]

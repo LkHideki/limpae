@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -171,6 +172,71 @@ pub struct Guard {
     trash: PathBuf,
 }
 
+/// The on-disk spelling of `path`'s last component, read without following it (`FSOPT_NOFOLLOW`). APFS and HFS+
+/// are usually case- and normalization-insensitive, so `~/library` opens `~/Library`; protected-path checks compare
+/// bytes and must see the name as stored. `None` when the name cannot be read (the caller then keeps its own).
+#[cfg(target_os = "macos")]
+fn on_disk_name(path: &Path) -> Option<OsString> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    #[repr(C)]
+    struct NameBuf {
+        length: u32,
+        name: libc::attrreference_t,
+        bytes: [u8; 1024 + 8], // NAME_MAX UTF-8 bytes (255 UTF-16 units can need up to 765) plus NUL, with room
+    }
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut req = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_NAME,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // SAFETY: plain-old-data buffer; zeroed is a valid bit pattern.
+    let mut buf: NameBuf = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is NUL-terminated, `req` and `buf` are valid for the sizes passed; FSOPT_NOFOLLOW keeps a symlink
+    // item from being resolved.
+    let rc = unsafe {
+        libc::getattrlist(
+            c.as_ptr(),
+            (&raw mut req).cast(),
+            (&raw mut buf).cast(),
+            std::mem::size_of::<NameBuf>(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let base = std::mem::offset_of!(NameBuf, name);
+    let start = base.checked_add_signed(buf.name.attr_dataoffset as isize)?;
+    let len = buf.name.attr_length as usize;
+    let total = (buf.length as usize).min(std::mem::size_of::<NameBuf>());
+    // SAFETY: reading the struct as bytes; bounds are checked against what the kernel reported and the buffer size.
+    let raw = unsafe { std::slice::from_raw_parts((&raw const buf).cast::<u8>(), total) };
+    let name = raw.get(start..start.checked_add(len)?)?;
+    let name = name.strip_suffix(&[0]).unwrap_or(name);
+    (!name.is_empty() && !name.contains(&b'/')).then(|| OsString::from_vec(name.to_vec()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn on_disk_name(_path: &Path) -> Option<OsString> {
+    None
+}
+
+/// Byte-wise `starts_with` ignoring ASCII case, as a second line behind [`on_disk_name`] for names it cannot read.
+pub(crate) fn starts_with_nocase(path: &Path, prefix: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (p, q) = (path.as_os_str().as_bytes(), prefix.as_os_str().as_bytes());
+    p.len() >= q.len()
+        && p[..q.len()].eq_ignore_ascii_case(q)
+        && (p.len() == q.len() || p[q.len()] == b'/' || q.last() == Some(&b'/'))
+}
+
 fn canon(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
@@ -207,12 +273,13 @@ impl Guard {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(GuardError::Protected);
         };
+        let name = on_disk_name(path).unwrap_or_else(|| name.to_os_string());
         let real = fs::canonicalize(parent).map_err(|_| GuardError::Missing)?.join(name);
 
-        if self.protected.iter().any(|p| p.starts_with(&real)) {
+        if self.protected.iter().any(|p| p.starts_with(&real) || starts_with_nocase(p, &real)) {
             return Err(GuardError::Protected);
         }
-        if self.forbidden.iter().any(|f| real.starts_with(f)) {
+        if self.forbidden.iter().any(|f| real.starts_with(f) || starts_with_nocase(&real, f)) {
             return Err(GuardError::Forbidden);
         }
 
@@ -284,6 +351,36 @@ mod tests {
         fs::write(home.join(".ssh/id_ed25519"), b"x").unwrap();
         let guard = Guard::new(&home);
         Fixture { _tmp: tmp, home, guard }
+    }
+
+    /// Case-insensitive volumes open `~/library` as `~/Library`; the check must see the stored name.
+    #[test]
+    fn case_variants_of_protected_and_forbidden_paths_are_refused() {
+        let f = fixture();
+        let case_sensitive = fs::symlink_metadata(f.home.join("LIBRARY")).is_err();
+        if case_sensitive {
+            return; // the variants name nothing here, so there is nothing to bypass
+        }
+        for p in ["library", "LIBRARY/caches", "documents"] {
+            assert_eq!(f.guard.check(&f.home.join(p), &Policy::MoveToTrash), Err(GuardError::Protected), "{p}");
+        }
+        for p in ["library/keychains", ".SSH", ".SSH/id_ed25519", "Library/KEYCHAINS"] {
+            assert_eq!(f.guard.check(&f.home.join(p), &Policy::MoveToTrash), Err(GuardError::Forbidden), "{p}");
+        }
+        let real = f.guard.check(&f.home.join("Library/Caches/COM.FOO"), &Policy::MoveToTrash).unwrap();
+        assert_eq!(real, f.home.join("Library/Caches/com.foo"), "resolved to the stored spelling");
+    }
+
+    #[test]
+    fn on_disk_name_does_not_follow_symlinks() {
+        let f = fixture();
+        let link = f.home.join("Library/Caches/Link");
+        symlink(f.home.join(".ssh"), &link).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(on_disk_name(&link).as_deref(), Some(std::ffi::OsStr::new("Link")));
+        }
+        assert!(starts_with_nocase(Path::new("/a/B/c"), Path::new("/A/b")));
+        assert!(!starts_with_nocase(Path::new("/a/bc"), Path::new("/a/b")));
     }
 
     fn junk(f: &Fixture) -> Policy {
