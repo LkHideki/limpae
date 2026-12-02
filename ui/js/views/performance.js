@@ -425,8 +425,11 @@ export function enter(ctx) {
       monitorUi = buildMonitor();
       mount(bodyEl, monitorUi.el);
       monitorUi.update(S.res.monitor);
+      // Unfocused but visible (watched next to another app), readings slow to one in three: each one spawns `ps`.
+      let beat = 0;
       const tick = async () => {
         if (ticking || document.hidden || !ctx.alive || S.tab !== 'monitor') return;
+        if (document.body.classList.contains('idle') && beat++ % 3 !== 0) return;
         ticking = true;
         try {
           const m = await api.perfMonitor();

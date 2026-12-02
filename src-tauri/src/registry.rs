@@ -111,6 +111,11 @@ impl Registry {
         self.entries.get(&id).map(|e| e.task)
     }
 
+    /// Forgets the leftovers of every app (their app ids are replaced by a new listing).
+    pub fn drop_leftovers(&mut self) {
+        self.entries.retain(|_, e| !matches!(e.task, Task::Leftovers(_)));
+    }
+
     pub fn forget(&mut self, ids: &[u64]) {
         for id in ids {
             self.entries.remove(id);

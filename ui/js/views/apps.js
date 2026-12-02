@@ -165,6 +165,7 @@ export function enter(ctx) {
     let ok = false;
     try {
       store.apps = await api.apps();
+      store.icons.clear(); // ids are fresh on every listing; old icons would only pile up
       resetData();
       applyMeta(await api.appMeta().catch(() => []));
       ok = true;
@@ -188,6 +189,7 @@ export function enter(ctx) {
     let ok = false;
     try {
       store.apps = await api.apps();
+      store.icons.clear(); // ids are fresh on every listing; old icons would only pile up
       resetData();
       const ov = await api.appsOverview();
       const meta = await api.appMeta().catch(() => []);

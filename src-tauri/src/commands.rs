@@ -207,6 +207,8 @@ pub(crate) fn load_apps(st: &AppState, p: &Progress) -> Result<Vec<AppDto>, Stri
         return Err(ERR_CANCELLED.into());
     }
     let mut reg = lock(&st.registry);
+    // Leftovers are keyed by app id; the old ids are gone with this listing, and so are their leftovers.
+    reg.drop_leftovers();
     let with_ids: Vec<_> = apps.into_iter().map(|a| (reg.alloc_id(), a)).collect();
     drop(reg);
     let dto = with_ids.iter().map(|(id, a)| AppDto::new(*id, a)).collect();

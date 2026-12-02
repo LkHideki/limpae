@@ -253,6 +253,7 @@ export function enter(ctx) {
       S.sum.perf = { flagged: r.agents.filter((a) => a.flagged).length, login: r.login.items.length, needsAutomation: !!r.login.needsAutomation, loginErr: !!r.login.error };
     } else if (m.id === 'apps') {
       store.apps = await api.apps();
+      store.icons.clear(); // ids are fresh on every listing; old icons would only pile up
       const ov = await api.appsOverview();
       const meta = await api.appMeta().catch(() => []);
       S.apps = { ov, meta };
