@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Group;
 
+/// Far above any real settings file; a bigger one is not read into memory.
+const MAX_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Keeps a copy of a settings file that could not be read whole (`settings.json.unreadable-<unix secs>`), once per
+/// distinct moment, so the user's original survives the next save.
+fn backup_unreadable(path: &Path) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _ = fs::copy(path, path.with_extension(format!("json.unreadable-{secs}")));
+}
+
 /// Which modules a Sweep scan runs. All on by default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -87,18 +97,68 @@ impl Settings {
         Self::load(&path)
     }
 
-    /// Missing or unreadable settings are not an error: the app starts with defaults.
+    /// Missing or unreadable settings are not an error: the app starts with defaults. A file that does not parse
+    /// as a whole (a hand edit, a newer version's format) keeps every field that still does, so one bad value never
+    /// silently empties the ignore list, and the original is copied aside before the next save replaces it.
     pub fn load(path: &Path) -> Self {
-        fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        if fs::metadata(path).is_ok_and(|m| m.len() > MAX_SETTINGS_BYTES) {
+            backup_unreadable(path);
+            return Self::default();
+        }
+        let Ok(bytes) = fs::read(path) else { return Self::default() };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(s) => s.sanitized(),
+            Err(_) => {
+                backup_unreadable(path);
+                Self::salvage(&bytes).sanitized()
+            }
+        }
     }
 
-    /// Atomic write (temp file + rename) so a crash never leaves a truncated file.
+    /// Field by field: each key of the stored object is kept when, on its own, it deserializes.
+    fn salvage(bytes: &[u8]) -> Self {
+        let Ok(serde_json::Value::Object(stored)) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Self::default();
+        };
+        let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(Self::default()) else {
+            return Self::default();
+        };
+        for (k, v) in stored {
+            let mut trial = merged.clone();
+            trial.insert(k.clone(), v.clone());
+            if serde_json::from_value::<Self>(serde_json::Value::Object(trial)).is_ok() {
+                merged.insert(k, v);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default()
+    }
+
+    /// Values the UI could not have produced are reset: an unknown language becomes English.
+    pub fn sanitized(mut self) -> Self {
+        if !["en", "pt", "id"].contains(&self.language.as_str()) {
+            self.language = "en".into();
+        }
+        self
+    }
+
+    /// Atomic write (temp file + rename) so a crash never leaves a truncated file. The temp file is created fresh
+    /// (`O_EXCL`, never through a symlink planted at its predictable name) and readable by the user only.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let body = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
         fs::rename(tmp, path)
     }
 
@@ -152,6 +212,37 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::model::{Item, Policy};
+
+    #[test]
+    fn one_bad_value_keeps_the_rest_and_the_original() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("settings.json");
+        fs::write(&p, br#"{"ignored":["/Users/x/Keep"],"sounds":"loud","language":"pt","menuBar":true}"#).unwrap();
+        let s = Settings::load(&p);
+        assert_eq!(s.ignored, [PathBuf::from("/Users/x/Keep")], "the ignore list survives a bad field");
+        assert!(s.menu_bar && s.sounds, "good fields kept, the bad one falls back to its default");
+        assert_eq!(s.language, "pt");
+        let backups = fs::read_dir(t.path()).unwrap().filter_map(Result::ok);
+        assert!(backups.into_iter().any(|e| e.file_name().to_string_lossy().contains("unreadable")));
+        fs::write(&p, b"{not json").unwrap();
+        assert_eq!(Settings::load(&p), Settings::default());
+        fs::write(&p, br#"{"language":"xx"}"#).unwrap();
+        assert_eq!(Settings::load(&p).language, "en");
+    }
+
+    #[test]
+    fn save_never_writes_through_a_planted_temp_symlink() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("settings.json");
+        let victim = t.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, p.with_extension("json.tmp")).unwrap();
+        Settings::default().save(&p).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(Settings::load(&p), Settings::default());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn missing_or_corrupt_file_loads_defaults() {

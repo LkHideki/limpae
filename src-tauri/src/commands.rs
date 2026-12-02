@@ -463,7 +463,7 @@ pub fn set_settings(app: AppHandle, state: State<'_, Shared>, settings: Settings
     let ignored = std::mem::take(&mut cur.ignored);
     // Like the ignore list, the Sweep timestamp belongs to the backend (`mark_smart_care`).
     let last_smart_care = cur.last_smart_care;
-    *cur = Settings { ignored, last_smart_care, ..settings };
+    *cur = Settings { ignored, last_smart_care, ..settings }.sanitized();
     let saved = cur.save(&state.settings_path).map_err(|e| format!("Não foi possível salvar os ajustes: {e}"));
     drop(cur);
     crate::tray::apply(&app);
