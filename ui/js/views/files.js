@@ -14,6 +14,7 @@ import { outcomesToFailures, realFailures, stopDock } from '../actions.js';
 import { attachMenu, selectMenuButton } from '../menus.js';
 import { quickLook, quickLookRow } from '../quicklook.js';
 import { openSettings, reopenButton } from '../fda.js';
+import { distributionView } from './files-dist.js';
 
 const OPTIONS = [{ value: 50, label: '50 MB' }, { value: 100, label: '100 MB' }, { value: 500, label: '500 MB' }, { value: 1000, label: '1 GB' }];
 // Same bounds as the backend (settings::LARGE_FILE_MB_MIN/MAX); decimal megabytes, like Finder.
@@ -99,6 +100,7 @@ const PATHS = {
   chevron: ['M9.5 6l6 6-6 6'],
   down: ['M6.5 9.5l5.5 5.5 5.5-5.5'],
   disk: ['M4 9.5h16v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z', 'M4 9.5l2-4h12l2 4', 'M16.5 14h.01'],
+  chart: ['M4.5 19.5h15', 'M7.5 16.5v-4', 'M12 16.5V6.5', 'M16.5 16.5v-7'],
 };
 function fi(name, size = 18) {
   if (!PATHS[name]) return icon(name, size);
@@ -277,6 +279,7 @@ export function enter(ctx) {
     ctx.onBack(null);
     if (F.phase === 'review' && S.res) return renderManager();
     if (F.phase === 'results' && S.res && S.res.full) return renderResults();
+    if (F.phase === 'dist' && hasDist()) return renderDist();
     ensureStage();
     if (F.phase === 'done') return renderDone();
     return renderIdle();
@@ -356,7 +359,10 @@ export function enter(ctx) {
     if (!ctx.alive) return;
     if (cancelled) { F.phase = 'idle'; return render(); }
     const empty = { groups: [], total: 0, needsFda: false };
-    S.res = { large: out.large || empty, dl: out.dl || (home ? empty : null), dups: out.dups || empty, sim: out.sim || empty, icloud: out.icloud || (home ? empty : null), loc, locName: S.locs && S.locs[loc] ? S.locs[loc].name : HOME_NAME, minMb: mb, full: true, largeRef: null, ownsStore: home, failed, steps: steps.length };
+    // Measured by the Large and old walk; read once it succeeded (a failed step leaves none to show).
+    const dist = out.large && !failed.has('large') ? await api.filesDistribution().catch(() => null) : null;
+    if (!ctx.alive) return;
+    S.res = { dist, large: out.large || empty, dl: out.dl || (home ? empty : null), dups: out.dups || empty, sim: out.sim || empty, icloud: out.icloud || (home ? empty : null), loc, locName: S.locs && S.locs[loc] ? S.locs[loc].name : HOME_NAME, minMb: mb, full: true, largeRef: null, ownsStore: home, failed, steps: steps.length };
     S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
     S.optimize = undefined; // asked again the next time the iCloud category is opened
     if (home) { store.large = S.res.large; store.largeSel = S.lsel; }
@@ -410,7 +416,9 @@ export function enter(ctx) {
       },
     ];
     const el = h('section', { class: 'fl-results enter', dataset: { mod: 'files' }, 'aria-label': t('Resultados') },
-      h('div', { class: 'fl-bar' }, h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (await confirmRestart('files')) { F.phase = 'idle'; render(); } } }, icon('back', 15), t('Recomeçar')), h('span', { class: 'fl-where-tag' }, locLabel(r.locName))),
+      h('div', { class: 'fl-bar' }, h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (await confirmRestart('files')) { F.phase = 'idle'; render(); } } }, icon('back', 15), t('Recomeçar')),
+        h('div', { class: 'fl-bar-r' }, h('span', { class: 'fl-where-tag' }, locLabel(r.locName)),
+          hasDist() ? h('button', { class: 'btn sm', type: 'button', dataset: { fk: 'dist' }, onClick: () => { F.phase = 'dist'; render(); } }, fi('chart', 15), t('Distribuição de tamanhos')) : null)),
       h('h2', { class: 'fl-title' }, allFailed ? t('Não foi possível analisar.') : total ? t('Você tem {files} para revisar.', { files: plural(total, 'arquivo', 'arquivos') }) : t('Nada para revisar por aqui.')),
       h('p', { class: 'sub fl-sub' }, allFailed ? t('Tente de novo em instantes.') : total ? t('Revise cada categoria. Nada é selecionado nem removido sem a sua escolha.') : t('Tente outro local ou um tamanho mínimo menor.')),
       allFailed ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: scan }, t('Analisar de novo')) : null,
@@ -426,6 +434,24 @@ export function enter(ctx) {
   }
 
   function open(cat) { if (cat === 'icloud') S.optimize = undefined; S.cat = cat; F.phase = 'review'; render(); }
+
+  // ---------- Size distribution ----------
+  function hasDist() { return !!(S.res && S.res.full && S.res.dist && S.res.dist.files > 0); }
+
+  function renderDist() {
+    st = null;
+    ctx.reserveDock(false);
+    ctx.setDock(null);
+    const back = () => { F.phase = 'results'; render(); };
+    ctx.onBack(back);
+    mount(ctx.root, distributionView({
+      dist: S.res.dist,
+      where: locLabel(S.res.locName),
+      onBack: back,
+      onReviewLarge: countOf('large') ? () => open('large') : null,
+      onCleanup: (f) => listeners.push(f),
+    }));
+  }
 
   // ---------- Manager ----------
   // Removes ids from all categories (after removing or ignoring); a set of copies with a single item ceases to exist.
