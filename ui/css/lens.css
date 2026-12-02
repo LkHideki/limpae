@@ -160,7 +160,9 @@
   .ll-head { padding-left: 12px; padding-right: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .bub-layer.leave-in, .bub-layer.leave-out { transition: none; }
+  .bub-layer.leave-in, .bub-layer.leave-out, .sun-host.leave-in, .sun-host.leave-out { transition: none; }
+  .sun-host.enter-in .sun-svg, .sun-host.enter-out .sun-svg { animation: none !important; }
+  .sun-seg, .sun-center circle { transition: none !important; }
   .bub-layer .bub-body, .ln-rows.swap .ln-row { animation: none !important; }
   .bub-body, .bub-check, .ln-act { transition: none; }
 }
@@ -168,3 +170,44 @@
 /* ---- iCloud notice (Files, iCloud category) ---- */
 .cloud-note { margin-top: 14px; padding: 12px 14px; border-radius: var(--r-m); background: rgba(255, 255, 255, .07); border: 1px solid var(--line); font-size: 13px; color: var(--text-2); line-height: 1.45; }
 .cloud-note b { color: var(--text); font-weight: 600; }
+
+/* ---- ring view (sunburst) and the view toggle ---- */
+.lens-views { flex: none; margin-left: 4px; }
+.lens-views button { font-size: 12.5px; padding: 0 12px; }
+.sun-host { position: absolute; inset: 0; --sun-gap: #0d1b38; --sun-ink: var(--text); --sun-ink-2: rgba(235, 242, 255, .84); }
+.sun-host[hidden] { display: none; }
+.sun-host.leave-in { transform: scale(1.9); opacity: 0; transition: transform .3s cubic-bezier(.5, 0, .85, .45), opacity .26s ease-in; pointer-events: none; }
+.sun-host.leave-out { transform: scale(.78); opacity: 0; transition: transform .22s ease-in, opacity .2s ease-in; pointer-events: none; }
+.sun-host.enter-in .sun-svg { animation: sun-in .42s cubic-bezier(.2, .8, .2, 1) backwards; }
+.sun-host.enter-out .sun-svg { animation: sun-out .42s cubic-bezier(.2, .8, .2, 1) backwards; }
+@keyframes sun-in { from { opacity: 0; transform: scale(.82); } }
+@keyframes sun-out { from { opacity: 0; transform: scale(1.18); } }
+.sun-svg { display: block; margin: 0 auto; overflow: visible; }
+.sun-seg { stroke: var(--sun-gap); stroke-width: 2px; stroke-linejoin: round; cursor: pointer; outline: none; transition: opacity .18s, filter .18s; }
+.sun-seg.file, .sun-seg.rest { cursor: default; }
+.sun-seg.file:not(.locked) { cursor: pointer; }
+.sun-host.has-hot .sun-seg:not(.path) { opacity: .42; }
+.sun-seg.hot, .sun-seg:hover { filter: brightness(1.12); }
+.sun-seg:focus-visible { stroke: #fff; stroke-width: 3px; }
+.sun-seg.sel { stroke: var(--lime); stroke-width: 3px; }
+.sun-seg.part { stroke: rgba(184, 243, 107, .55); stroke-width: 2.5px; }
+.sun-center circle { fill: rgba(255, 255, 255, .07); stroke: var(--line); stroke-width: 1px; }
+.sun-center.up { cursor: pointer; }
+.sun-center.up:hover circle { fill: rgba(255, 255, 255, .13); }
+.sun-center { outline: none; }
+.sun-center:focus-visible circle { stroke: #fff; stroke-width: 2.5px; }
+.sun-c-name { fill: var(--sun-ink); font-size: 13px; font-weight: 600; }
+.sun-c-size { fill: var(--sun-ink-2); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.sun-c-up { fill: var(--sun-ink-2); font-size: 13px; }
+.sun-legend { position: absolute; left: 0; right: 0; bottom: 0; height: 34px; display: flex; flex-wrap: wrap; justify-content: center; align-content: center; gap: 4px 16px; padding: 0 6px; overflow: hidden; font-size: 12.5px; color: var(--sun-ink-2); }
+.sun-legend span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.sun-legend b { font-weight: 600; color: var(--sun-ink); max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sun-legend small { font-size: 12px; color: var(--sun-ink-2); font-variant-numeric: tabular-nums; }
+.sun-sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.sun-tip { position: absolute; z-index: 2; min-width: 150px; max-width: 280px; padding: 9px 11px; border-radius: 12px; pointer-events: none; background: rgba(10, 22, 46, .96); border: 1px solid rgba(255, 255, 255, .16); box-shadow: 0 14px 30px -12px rgba(0, 0, 0, .7); font-size: 12px; }
+.sun-tip[hidden] { display: none; }
+.sun-tip-t { display: block; margin-bottom: 4px; font-size: 12.5px; font-weight: 600; color: var(--sun-ink); overflow-wrap: anywhere; }
+.sun-tip-r { display: flex; align-items: baseline; gap: 8px; color: var(--sun-ink-2); }
+.sun-tip-r strong { color: var(--sun-ink); font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.sun-none { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-3); font-size: 14px; pointer-events: none; }
+.sun-none[hidden] { display: none; }

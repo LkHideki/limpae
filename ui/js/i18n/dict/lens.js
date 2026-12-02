@@ -69,4 +69,11 @@ export default {
   'Ver log': { en: 'View Log', id: 'Lihat Log' },
   'Ir para a Lixeira': { en: 'Go to Trash', id: 'Buka Tempat Sampah' },
   'Concluir': { en: 'Done', id: 'Selesai' },
+  'Anel': { en: 'Ring', id: 'Cincin' },
+  'Bolhas': { en: 'Bubbles', id: 'Gelembung' },
+  'Visualização do mapa': { en: 'Map view', id: 'Tampilan peta' },
+  'Gráfico em anel do espaço': { en: 'Ring chart of the space', id: 'Bagan cincin ruang' },
+  'Subir um nível': { en: 'Up one level', id: 'Naik satu tingkat' },
+  '{pct} da pasta atual': { en: '{pct} of this folder', id: '{pct} dari folder ini' },
+  'Pastas principais': { en: 'Main folders', id: 'Folder utama' },
 };

@@ -6,11 +6,12 @@ import { icon } from '../art.js';
 import { api } from '../api.js';
 import { store, bump } from '../store.js';
 import { bytesParts, fmtBytes, fmtNum, plural, pct } from '../format.js';
-import { confirmDialog, confirmRestart, failuresSheet, stage, checkbox } from '../ui.js';
+import { confirmDialog, confirmRestart, failuresSheet, stage, checkbox, segmented } from '../ui.js';
 import { removeGroups, realFailures, stopDock } from '../actions.js';
 import { fitBubbles } from '../pack.js';
 import { createReview, openMenu } from './review.js';
 import { lensQuickLook, quickLookRow } from '../quicklook.js';
+import { createSun } from './lens-sun.js';
 
 // How many bubbles the map shows at most; the rest becomes "Other items". In small areas the map shows fewer.
 const TOP_MAX = 13, TOP_MIN = 6, TOP_TRY = [13, 12, 11, 10, 9, 8, 7, 6];
@@ -18,7 +19,10 @@ const GAP = 10, PAD = 8, R_MIN = 46, R_MAX = 120, F_GOOD = 0.66;
 const LIST_CHUNK = 250;
 
 // Session state: survives module switch (the map stays in the backend until the next scan).
-const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map() };
+const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun' };
+
+// The views of the map, in toggle order. A new view = one entry here + its draw function in `drawView`.
+const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', label: () => t('Bolhas') }];
 
 const reducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -128,7 +132,7 @@ function midCut(name, cap) {
 // ============================================================================================================
 export function enter(ctx) {
   let st = null, cancelled = false, navToken = 0;
-  let rows = new Map(), bubs = new Map(), cbs = new Map(), restIds = new Set();
+  let rows = new Map(), bubs = new Map(), cbs = new Map(), restIds = new Set(), sun = null;
   let selLabel = null, reviewBtn = null, menuBtn = null;
   let shell = null, layoutInfo = null;
   if (!['map', 'review', 'done'].includes(S.phase) || (S.phase === 'map' && !S.cur) || (S.phase === 'review' && !S.review)) S.phase = 'idle';
@@ -151,7 +155,9 @@ export function enter(ctx) {
   function dropShell() {
     if (shell && shell.ro) shell.ro.disconnect();
     shell = null; layoutInfo = null;
+    dropSun();
   }
+  function dropSun() { if (sun) sun.destroy(); sun = null; }
 
   // ---------- selection ----------
   function ancestorsSelected(id) {
@@ -197,6 +203,7 @@ export function enter(ctx) {
       cb.disabled = ancestorsSelected(id) || !node(id).selectable;
     }
     for (const [id, el] of rows) if (id !== 'other') el.classList.toggle('sel', stateOf(id, partial) === 'on');
+    if (sun) sun.setSel((id) => stateOf(id, partial));
     const kids = S.cur.children.filter((c) => c.selectable);
     const nSel = kids.filter((c) => stateOf(c.id, partial) === 'on').length;
     if (menuBtn) menuBtn.firstChild.textContent = nSel === 0 ? t('Nenhum') : nSel === kids.length ? t('Tudo') : `${nSel} ${t('de')} ${kids.length}`;
@@ -252,7 +259,7 @@ export function enter(ctx) {
       if (!cancelled) {
         const root = S.roots[S.rootIdx];
         S.root = r.root; S.vol = { total: r.volumeTotal, used: r.volumeUsed, name: root.name, isVolume: !!root.isVolume };
-        S.cache = new Map([[r.root.id, r.root]]); S.sel = new Set(); S.hist = []; S.pos = -1; S.cur = null; S.icons = new Map();
+        S.cache = new Map([[r.root.id, r.root]]); S.kids = new Map(); S.sel = new Set(); S.hist = []; S.pos = -1; S.cur = null; S.icons = new Map();
         ok = true;
       }
     } catch (e) { if (!cancelled) play('error'); /* the toast's 'err' is gated on focus, while 'error' is a result cue that also reaches a background window (the two duck each other) */ }
@@ -282,27 +289,43 @@ export function enter(ctx) {
     r.children.sort((a, b) => b.size - a.size);
     S.cache.set(r.node.id, r.node);
     for (const c of r.children) S.cache.set(c.id, c);
+    S.kids.set(r.node.id, r.children);
     if (push) { S.hist = S.hist.slice(0, S.pos + 1); S.hist.push(id); S.pos = S.hist.length - 1; }
     S.cur = r; S.expanded = false; S.listLimit = LIST_CHUNK;
+  }
+
+  // Children of any folder for the ring view (cached; also feeds the node cache so selection can walk the ancestors).
+  async function kidsOf(id) {
+    if (S.kids.has(id)) return S.kids.get(id);
+    let r;
+    try { r = await api.lensChildren(id); } catch (e) { return null; }
+    if (!ctx.alive) return null;
+    r.children.sort((a, b) => b.size - a.size);
+    for (const c of r.children) if (!S.cache.has(c.id)) S.cache.set(c.id, c);
+    S.kids.set(id, r.children);
+    return r.children;
   }
 
   // UI navigation, with transition: dir 'in' = enter (the camera dives into the bubble), 'out' = go up/back.
   async function go(id, { push = true, dir = 'in', from = null } = {}) {
     if (!shell) return false;
     const token = ++navToken;
+    const kb = !!(sun && shell.sunHost.contains(document.activeElement));
     const anim = leave(dir, from || bubs.get(id));
     let r;
-    try { r = await api.lensChildren(id); } catch (e) { shell.layer.classList.remove('leave-in', 'leave-out'); return false; }
+    try { r = await api.lensChildren(id); } catch (e) { activeLayer().classList.remove('leave-in', 'leave-out'); return false; }
     await anim;
     if (token !== navToken || !ctx.alive || !shell) return false;
     commit(r, id, push);
     renderMap(dir);
+    if (kb && sun) sun.focusFirst();
     return true;
   }
+  const activeLayer = () => (S.view === 'sun' ? shell.sunHost : shell.layer);
   function leave(dir, fromEl) {
-    const layer = shell.layer;
+    const layer = activeLayer();
     if (reducedMotion()) return Promise.resolve();
-    layer.style.transformOrigin = dir === 'in' && fromEl ? `${fromEl.offsetLeft + fromEl.offsetWidth / 2}px ${fromEl.offsetTop + fromEl.offsetHeight / 2}px` : '50% 50%';
+    layer.style.transformOrigin = dir === 'in' && fromEl && fromEl.offsetWidth ? `${fromEl.offsetLeft + fromEl.offsetWidth / 2}px ${fromEl.offsetTop + fromEl.offsetHeight / 2}px` : '50% 50%';
     layer.classList.remove('leave-in', 'leave-out');
     void layer.offsetWidth;
     layer.classList.add(dir === 'in' ? 'leave-in' : 'leave-out');
@@ -320,6 +343,7 @@ export function enter(ctx) {
     const r = rows.get(id), b = bubs.get(id) || (restIds.has(id) ? bubs.get('other') : null);
     if (r) r.classList.toggle('hot', on);
     if (b) b.classList.toggle('hot', on);
+    if (sun) sun.hot(id, on);
   }
 
   const below = (el) => { const r = el.getBoundingClientRect(); return { x: r.left, y: r.bottom + 6 }; };
@@ -422,7 +446,7 @@ export function enter(ctx) {
     // Only folder navigation staggers the rows (renderMap adds 'swap' back after this); redraws must not replay it.
     shell.listEl.classList.remove('swap');
     rows = new Map(); cbs = new Map();
-    const kids = S.cur.children, k = layoutInfo ? layoutInfo.k : Math.min(TOP_MAX, kids.length);
+    const kids = S.cur.children, k = layoutInfo && S.view === 'bubbles' ? layoutInfo.k : Math.min(TOP_MAX, kids.length);
     const head = kids.slice(0, k), rest = kids.slice(k);
     restIds = new Set(rest.map((c) => c.id));
     const out = head.map(row);
@@ -518,12 +542,39 @@ export function enter(ctx) {
     return el;
   }
 
+  // Draws the chosen view of the current folder. The bubble layer and the ring host share the enter/leave classes.
   function drawMap(dir) {
-    const layer = shell.layer;
+    for (const l of [shell.layer, shell.sunHost]) { l.classList.remove('leave-in', 'leave-out', 'enter-in', 'enter-out', 'still'); l.style.transformOrigin = ''; }
+    const isSun = S.view === 'sun';
+    shell.layer.hidden = isSun; shell.sunHost.hidden = !isSun;
+    shell.layer.setAttribute('aria-hidden', String(isSun));
     bubs = new Map();
+    dropSun();
+    if (isSun) { drawSun(dir); return; }
+    drawBubbles(dir);
+  }
+
+  function drawSun(dir) {
+    const layer = shell.sunHost;
+    layoutInfo = null;
+    shell.empty.hidden = true;
+    shell.size = [shell.mapEl.clientWidth, shell.mapEl.clientHeight];
+    if (shell.size[0] < 80 || shell.size[1] < 80) { mount(layer); return; }
+    const cur = S.cur.node, atRoot = cur.id === S.root.id;
+    sun = createSun(layer, {
+      cur: S.cur, title: atRoot ? volName() : nodeName(cur), up: cur.parent != null, name: nodeName, kidsOf,
+      onDrill: (n) => drill(n, null), onUp: goUp, onToggle: (n) => toggle(n.id),
+      onMenu: (n, at, opener, mark) => nodeMenu(n, at, opener, mark), onPreview: (n) => lensQuickLook(n.id), canPreview,
+      onHot: (id, on) => { const r = rows.get(id); if (r) r.classList.toggle('hot', on); }, reduced: reducedMotion,
+    });
+    refreshSel();
+    if (dir === 'resize' || reducedMotion()) layer.classList.add('still');
+    else { void layer.offsetWidth; layer.classList.add(dir === 'out' ? 'enter-out' : 'enter-in'); }
+  }
+
+  function drawBubbles(dir) {
+    const layer = shell.layer;
     layoutInfo = computeLayout();
-    layer.classList.remove('leave-in', 'leave-out', 'enter-in', 'enter-out', 'still');
-    layer.style.transformOrigin = '';
     if (!layoutInfo) { mount(layer); return; }
     const els = layoutInfo.items.map(bubble);
     mount(layer, els);
@@ -569,14 +620,17 @@ export function enter(ctx) {
 
     const layer = h('div', { class: 'bub-layer', role: 'group', 'aria-label': t('Mapa de bolhas') });
     layer.addEventListener('dblclick', (e) => { if (e.target === layer) goUp(); });
+    const sunHost = h('div', { class: 'sun-host', hidden: S.view !== 'sun' });
     const empty = h('div', { class: 'map-empty', hidden: true }, t('Nada para mostrar aqui.'));
-    const mapEl = h('div', { class: 'lens-map' }, layer, empty);
+    const mapEl = h('div', { class: 'lens-map' }, layer, sunHost, empty);
     mapEl.addEventListener('dblclick', (e) => { if (e.target === mapEl) goUp(); });
 
     const backBtn = h('button', { class: 'nav-arrow', type: 'button', 'aria-label': t('Voltar'), title: t('Voltar') + ' (⌘[)', onClick: goBack }, icon('back', 16));
     const fwdBtn = h('button', { class: 'nav-arrow fwd', type: 'button', 'aria-label': t('Avançar'), title: t('Avançar') + ' (⌘])', onClick: goFwd }, icon('back', 16));
     const crumbs = h('nav', { class: 'crumbs', 'aria-label': t('Caminho') });
-    const nav = h('div', { class: 'lens-nav' }, backBtn, fwdBtn, crumbs);
+    const viewSeg = segmented(VIEWS.map((v) => ({ value: v.value, label: v.label() })), S.view, (v) => { S.view = v; if (shell && S.cur) { drawMap('in'); drawList(); } }, t('Visualização do mapa'));
+    viewSeg.classList.add('lens-views');
+    const nav = h('div', { class: 'lens-nav' }, backBtn, fwdBtn, crumbs, viewSeg);
 
     selLabel = h('div', { class: 'lens-sel', 'aria-live': 'polite' });
     reviewBtn = h('button', { class: 'btn primary lens-review', type: 'button', disabled: true, onClick: review }, t('Revisar e Remover'));
@@ -595,7 +649,7 @@ export function enter(ctx) {
       else if (e.metaKey && e.key === ']') { e.preventDefault(); goFwd(); }
     });
     el.addEventListener('click', (e) => { if (e.target.closest('button, [role="button"], .ln-row, .cb, a, input')) return; el.focus({ preventScroll: true }); });
-    shell = { el, layer, mapEl, empty, listEl, headIc, headT, crumbs, backBtn, fwdBtn, size: [0, 0], ro: null };
+    shell = { el, layer, sunHost, mapEl, empty, listEl, headIc, headT, crumbs, backBtn, fwdBtn, size: [0, 0], ro: null };
     mount(ctx.root, el);
 
     // The drawing depends on the map size: redraws (without animation) when the window changes.
