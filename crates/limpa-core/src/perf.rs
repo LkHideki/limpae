@@ -262,6 +262,12 @@ fn outer_app(path: &Path) -> Option<PathBuf> {
 }
 
 /// Owning app: the first absolute path (program or argument) that lies inside an `.app`.
+/// An agent is Limpae's when the program it runs lives inside Limpae's own bundle. A label alone proves nothing:
+/// any program can call itself `br.com.limpae.*` to hide from the list of manageable agents.
+fn is_own(owner: Option<&AppRef>, own_bundle_id: &str) -> bool {
+    !own_bundle_id.is_empty() && owner.and_then(|o| o.bundle_id.as_deref()) == Some(own_bundle_id)
+}
+
 fn owner_of(program: Option<&Path>, args: &[String]) -> Option<AppRef> {
     let candidates = program.map(Path::to_path_buf).into_iter().chain(args.iter().map(PathBuf::from));
     let bundle = candidates.filter(|p| p.is_absolute()).find_map(|p| outer_app(&p))?;
@@ -409,9 +415,7 @@ pub fn scan_agents(dirs: &AgentDirs, uid: u32, own_bundle_id: &str, r: &dyn Runn
                 }
                 None => SignatureInfo { status: Signature::NoProgram, signer: None },
             };
-            let own = !own_bundle_id.is_empty()
-                && (p.label.starts_with(own_bundle_id)
-                    || owner.as_ref().and_then(|o| o.bundle_id.as_deref()) == Some(own_bundle_id));
+            let own = is_own(owner.as_ref(), own_bundle_id);
             let (manageable, note) = if p.scope != Scope::User {
                 (false, Some(NOTE_SYSTEM))
             } else if !p.readable || !valid_label(&p.label) {
@@ -477,10 +481,7 @@ pub fn user_agent_label(user_dir: &Path, plist: &Path, own_bundle_id: &str) -> R
         return Err(NOTE_APPLE);
     }
     let owner = owner_of(p.program.as_deref(), &p.args);
-    let own = !own_bundle_id.is_empty()
-        && (p.label.starts_with(own_bundle_id)
-            || owner.as_ref().and_then(|o| o.bundle_id.as_deref()) == Some(own_bundle_id));
-    if own {
+    if is_own(owner.as_ref(), own_bundle_id) {
         return Err(NOTE_OWN);
     }
     Ok(p.label)
@@ -1243,7 +1244,11 @@ mod tests {
         );
         write_agent(&user, "gone.plist", "com.gone.agent", "/nonexistent/prog", "");
         write_agent(&user, "apple.plist", "com.apple.thing", "/usr/bin/true", "");
-        write_agent(&user, "own.plist", "br.com.limpae.helper", "/usr/bin/true", "");
+        let limpae = make_app(dir.path(), "Limpae", "br.com.limpae");
+        let own_prog = limpae.join("Contents/MacOS/bin");
+        write_agent(&user, "own.plist", "br.com.limpae.helper", own_prog.to_str().unwrap(), "");
+        // Only the name is Limpae's: still listed as manageable.
+        write_agent(&user, "impostor.plist", "br.com.limpae.updater", "/usr/bin/true", "");
         write_agent(&user, "off.plist", "com.off.agent", "/usr/bin/true", "");
         write_agent(&sysa, "com.sys.agent.plist", "com.sys.agent", "/usr/bin/true", "");
         write_agent(&sysd, "com.sys.daemon.plist", "com.sys.daemon", "/usr/bin/true", "");
@@ -1274,6 +1279,7 @@ mod tests {
         assert_eq!(by("com.off.agent").state, Some(AgentState::Disabled));
         assert!(!by("com.apple.thing").manageable);
         assert_eq!(by("br.com.limpae.helper").note.as_deref(), Some(NOTE_OWN));
+        assert!(by("br.com.limpae.updater").manageable, "a label alone is not proof of ownership");
         for l in ["com.sys.agent", "com.sys.daemon"] {
             let s = by(l);
             assert!(!s.manageable && s.state.is_none());
@@ -1298,8 +1304,12 @@ mod tests {
         assert!(user_agent_label(&user, &apple, "br.com.limpae").is_err());
         let bad = write_agent(&user, "c.plist", "bad label;rm", "/usr/bin/true", "");
         assert!(user_agent_label(&user, &bad, "br.com.limpae").is_err());
-        let own = write_agent(&user, "d.plist", "br.com.limpae.x", "/usr/bin/true", "");
-        assert!(user_agent_label(&user, &own, "br.com.limpae").is_err());
+        let limpae = make_app(dir.path(), "Limpae", "br.com.limpae");
+        let own_prog = limpae.join("Contents/MacOS/bin");
+        let own = write_agent(&user, "d.plist", "br.com.limpae.x", own_prog.to_str().unwrap(), "");
+        assert_eq!(user_agent_label(&user, &own, "br.com.limpae"), Err(NOTE_OWN));
+        let impostor = write_agent(&user, "f.plist", "br.com.limpae.y", "/usr/bin/true", "");
+        assert_eq!(user_agent_label(&user, &impostor, "br.com.limpae").as_deref(), Ok("br.com.limpae.y"));
         // Outside the user's agents folder.
         let outside = write_agent(dir.path(), "e.plist", "com.out.agent", "/usr/bin/true", "");
         assert!(user_agent_label(&user, &outside, "br.com.limpae").is_err());

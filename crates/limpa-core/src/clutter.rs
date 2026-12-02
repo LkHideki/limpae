@@ -582,15 +582,26 @@ mod macos_image {
         let dim = |key: &'static CFString| props.get(key).and_then(|n| n.as_i64()).unwrap_or(0).max(0) as u64;
         // SAFETY: extern statics, valid for the process lifetime.
         let (w, h) = unsafe { (dim(kCGImagePropertyPixelWidth), dim(kCGImagePropertyPixelHeight)) };
-        w * h
+        w.saturating_mul(h)
+    }
+
+    /// Largest image decoded (250 megapixels, above any camera). The size comes from the header, read before any
+    /// pixel is decoded: a planted file declaring a huge canvas (a decompression bomb) is skipped, not rendered.
+    const MAX_DECODE_PIXELS: u64 = 250_000_000;
+
+    /// The image source, only when its header declares a known size within [`MAX_DECODE_PIXELS`].
+    fn bounded_source(path: &Path) -> Option<(CFRetained<CGImageSource>, u64)> {
+        let src = source(path)?;
+        let area = pixel_area(&src);
+        (area > 0 && area <= MAX_DECODE_PIXELS).then_some((src, area))
     }
 
     pub fn hash(path: &Path) -> Option<(u64, u64)> {
         autoreleasepool(|_| {
-            let src = source(path)?;
+            let (src, area) = bounded_source(path)?;
             let thumb = thumbnail(&src, 64)?;
             let gray = gray_9x8(&thumb)?;
-            Some((dhash_gray(&gray)?, pixel_area(&src)))
+            Some((dhash_gray(&gray)?, area))
         })
     }
 
@@ -609,7 +620,7 @@ mod macos_image {
 
     pub fn thumbnail_png(path: &Path, max_px: u32) -> Option<Vec<u8>> {
         autoreleasepool(|_| {
-            let src = source(path)?;
+            let (src, _) = bounded_source(path)?;
             let thumb = thumbnail(&src, max_px)?;
             let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &thumb);
             let props = NSDictionary::<_, AnyObject>::new();

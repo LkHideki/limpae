@@ -76,6 +76,11 @@ struct Meta {
     version: Option<String>,
 }
 
+/// `CFBundleIdentifier` of the bundle at `app` as it is on disk now.
+pub fn bundle_id_of(app: &Path) -> Option<String> {
+    read_meta(app).map(|m| m.bundle_id)
+}
+
 fn read_meta(app: &Path) -> Option<Meta> {
     let value = crate::plistio::value(&app.join("Contents/Info.plist"))?;
     let dict = value.as_dictionary()?;

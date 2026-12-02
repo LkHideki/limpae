@@ -34,6 +34,7 @@ pub(crate) const OWN_BUNDLE_ID: &str = "br.com.limpae";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const ERR_CANCELLED: &str = "Varredura cancelada.";
 const ERR_APP_GONE: &str = "App não encontrado. Atualize a lista de apps.";
+const ERR_APP_REPLACED: &str = "O app mudou desde a lista. Atualize a lista de apps.";
 const ERR_APP_KEPT: &str = "mantido porque o app não pôde ser removido";
 const ERR_NOT_RECONFIRMED: &str = "não foi confirmado como parte do app na verificação final";
 pub(crate) const ERR_APP_OPEN: &str = "o app dono deste cache está aberto; feche-o e tente de novo";
@@ -335,6 +336,10 @@ pub async fn uninstall(
         let opts =
             RemoveOptions { permanent: permanent.unwrap_or(false), cancel: Some(&session.flag), ..Default::default() };
         let info = lock(&st.apps).get(&app_id).cloned().ok_or(ERR_APP_GONE)?;
+        // The listed path must still hold the listed app: another bundle put in its place is not what the user chose.
+        if limpa_core::apps::bundle_id_of(&info.path).as_deref() != Some(info.bundle_id.as_str()) {
+            return Err(ERR_APP_REPLACED.into());
+        }
         let running = running_bundle_ids();
         if running.contains(&info.bundle_id) {
             return Err("Feche o app antes de desinstalar.".into());
