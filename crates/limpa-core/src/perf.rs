@@ -352,10 +352,13 @@ pub fn parse_codesign_dv(stderr: &str) -> (Option<String>, bool) {
 
 fn check_signature(r: &dyn Runner, prog: &Path) -> SignatureInfo {
     let none = |status| SignatureInfo { status, signer: None };
+    if !prog.is_absolute() {
+        return none(Signature::Unknown); // resolved through launchd's PATH: nothing to check here
+    }
     if std::fs::symlink_metadata(prog).is_err() {
         return none(Signature::Missing);
     }
-    let Some(v) = run(r, CODESIGN, &[a("--verify"), a("--strict"), a(prog)], T_QUICK) else {
+    let Some(v) = run(r, CODESIGN, &[a("--verify"), a("--strict"), a("--"), a(prog)], T_QUICK) else {
         return none(Signature::Unknown);
     };
     if v.timed_out {
@@ -369,8 +372,9 @@ fn check_signature(r: &dyn Runner, prog: &Path) -> SignatureInfo {
         let unsigned = v.stderr.contains("not signed at all");
         return none(if unsigned { Signature::Unsigned } else { Signature::Invalid });
     }
-    let (signer, adhoc) =
-        run(r, CODESIGN, &[a("-dv"), a(prog)], T_QUICK).map(|o| parse_codesign_dv(&o.stderr)).unwrap_or((None, false));
+    let (signer, adhoc) = run(r, CODESIGN, &[a("-dv"), a("--"), a(prog)], T_QUICK)
+        .map(|o| parse_codesign_dv(&o.stderr))
+        .unwrap_or((None, false));
     SignatureInfo { status: if adhoc { Signature::AdHoc } else { Signature::Valid }, signer }
 }
 

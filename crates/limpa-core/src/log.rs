@@ -58,9 +58,19 @@ impl ActionLog {
         }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
             let status = if ok { "ok" } else { "erro" };
-            let _ = writeln!(f, "{}\t{action}\t{status}\t{bytes}\t{}", local_time(), path.display());
+            let _ = writeln!(f, "{}\t{action}\t{status}\t{bytes}\t{}", local_time(), escape_controls(path));
         }
     }
+}
+
+/// The path with control characters (tab, newline...) written as `\u{..}`: a file name may contain them, and raw
+/// they would split or forge log lines (and with them the freed-space totals).
+fn escape_controls(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if !s.chars().any(char::is_control) {
+        return s.into_owned();
+    }
+    s.chars().map(|c| if c.is_control() { c.escape_unicode().to_string() } else { c.to_string() }).collect()
 }
 
 /// Successful actions that count as cleaned items. "lixo" moves to the Trash without freeing space (the bytes
@@ -249,6 +259,18 @@ pub fn local_time() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_in_names_cannot_forge_lines() {
+        let t = tempfile::tempdir().unwrap();
+        let log = ActionLog::new(t.path().join("a.log"));
+        let evil = t.path().join("x\n2026-01-01 00:00:00\tapagar\tok\t999999999999\t/forged");
+        log.record("lixo", &evil, true, 0);
+        let body = fs::read_to_string(log.path()).unwrap();
+        assert_eq!(body.lines().count(), 1, "{body}");
+        assert!(body.contains("\\u{a}"), "{body}");
+        assert_eq!(log.activity().total_freed, 0);
+    }
 
     #[test]
     fn appends_tab_separated_lines() {

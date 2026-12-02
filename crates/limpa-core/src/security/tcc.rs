@@ -142,7 +142,9 @@ pub fn read_db(path: &Path, system: bool) -> Result<Vec<Entry>, ReadError> {
     }
     let Some(path_str) = path.to_str() else { return Err(ReadError::Failed("caminho inválido".into())) };
     let sql = query();
-    let Some(out) = run_capture(SQLITE3, &["-readonly", "-json", path_str, &sql], READ_TIMEOUT) else {
+    let Some(out) =
+        run_capture(SQLITE3, &["-init", "/dev/null", "-readonly", "-json", "--", path_str, &sql], READ_TIMEOUT)
+    else {
         return Err(ReadError::Failed("o sqlite3 não respondeu a tempo".into()));
     };
     if !out.ok {

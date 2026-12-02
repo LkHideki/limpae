@@ -780,10 +780,37 @@ pub fn feed_of(app: &AppInfo) -> Option<Feed> {
 const MAX_APPCAST: u64 = 3_000_000;
 const MAX_CONCURRENT: usize = 8;
 
-/// Fetches `url` with the system `curl` (argument vector, no shell). `None` on any failure.
+/// Whether an update feed URL names a public host. The URL comes from another app's Info.plist, so a feed pointing
+/// at this Mac or the local network (`localhost`, `*.local`, IP literals, single-label names, credentials in the
+/// URL) would make Limpae send requests there on that app's behalf.
+fn public_https_host(url: &str) -> bool {
+    let Some(rest) = url.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h).trim_end_matches('.').to_ascii_lowercase();
+    let ip_literal = host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.split('.').all(|l| {
+            l.starts_with(|c: char| c.is_ascii_digit()) && l.bytes().all(|b| b.is_ascii_hexdigit() || b == b'x')
+        });
+    !host.is_empty()
+        && host.contains('.')
+        && !ip_literal
+        && host != "localhost"
+        && ![".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|s| host.ends_with(s))
+}
+
+/// Fetches `url` with the system `curl` (argument vector, no shell). `None` on any failure. `-q` comes first so a
+/// `~/.curlrc` cannot add options.
 fn curl(url: &str) -> Option<String> {
+    if !public_https_host(url) {
+        return None;
+    }
     let mut child = Command::new("/usr/bin/curl")
-        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5"])
+        .args(["-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5"])
         .args(["--max-time", "10", "--max-filesize", "3000000", "-A", "Limpae", "--"])
         .arg(url)
         .stdin(Stdio::null())
@@ -851,6 +878,28 @@ pub fn check_updates_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_feeds_must_name_a_public_host() {
+        for ok in ["https://example.com/appcast.xml", "https://a.b.example.org:8443/x?y#z", "HTTPS://Example.COM/x"] {
+            assert!(public_https_host(ok), "{ok}");
+        }
+        for bad in [
+            "http://example.com/x",
+            "https://localhost/x",
+            "https://api.localhost/x",
+            "https://printer.local/x",
+            "https://127.0.0.1/x",
+            "https://10.0.0.1:8443/x",
+            "https://0x7f.1/x",
+            "https://[::1]/x",
+            "https://user:pw@example.com/x",
+            "https://intranet/x",
+            "https:///x",
+        ] {
+            assert!(!public_https_host(bad), "{bad}");
+        }
+    }
     use crate::guard::Guard;
     use std::cmp::Ordering::{Equal, Greater, Less};
     use std::path::PathBuf;
