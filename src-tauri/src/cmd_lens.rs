@@ -208,7 +208,9 @@ pub async fn lens_scan(app: AppHandle, state: State<'_, Shared>, root: usize) ->
         let root = lock(&st.lens).roots.get(root).cloned().ok_or(ERR_NO_ROOT)?;
         // Free the previous map first: two big trees must not coexist.
         lock(&st.lens).tree = None;
-        let tree = lens::build(&root.path, p);
+        // The distribution's threshold is the user's large-file size, the same one Files uses.
+        let large = crate::commands::large_min_bytes(u64::from(lock(&st.settings).large_file_mb));
+        let tree = lens::build_measured(&root.path, p, large);
         if p.cancelled() {
             return Err(ERR_CANCELLED.into());
         }
@@ -224,6 +226,13 @@ pub async fn lens_scan(app: AppHandle, state: State<'_, Shared>, root: usize) ->
         Ok(dto)
     })
     .await
+}
+
+/// File-size distribution measured during the last finished Disk Map scan; it belongs to the stored tree, so it is
+/// gone whenever the tree is (new scan started, failed or cancelled). `None` before a scan finishes.
+#[tauri::command]
+pub fn lens_distribution(state: State<'_, Shared>) -> Option<limpa_core::sizestats::Distribution> {
+    lock(&state.lens).tree.as_ref().map(|t| t.distribution().clone())
 }
 
 #[tauri::command]

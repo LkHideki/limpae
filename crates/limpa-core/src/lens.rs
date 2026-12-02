@@ -24,7 +24,9 @@ use serde::Serialize;
 use crate::disk::disk_info;
 use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::model::Progress;
+use crate::settings::LARGE_FILE_MB_DEFAULT;
 use crate::size::own_bytes;
+use crate::sizestats::{Distribution, Histogram};
 
 /// Files whose allocated size is below this are folded into the directory's "small files" node (1 MB, decimal).
 pub const SMALL_FILE_BYTES: u64 = 1_000_000;
@@ -103,6 +105,9 @@ pub struct LensTree {
     nodes: Vec<Data>,
     root_path: PathBuf,
     dev: u64,
+    /// Sizes of every regular file the walk saw (measured before small files are folded), so it lives and dies
+    /// with the tree.
+    distribution: Distribution,
 }
 
 impl LensTree {
@@ -118,6 +123,11 @@ impl LensTree {
 
     pub fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    /// File-size distribution of the walk that built this tree.
+    pub fn distribution(&self) -> &Distribution {
+        &self.distribution
     }
 
     /// Bytes held by the tree: the arena plus the name buffers.
@@ -299,6 +309,7 @@ struct Ctx<'a> {
     /// (device, inode) of multiply-linked files already counted.
     seen: Mutex<HashSet<(u64, u64)>>,
     found: AtomicU64,
+    hist: &'a Histogram,
     p: &'a Progress,
 }
 
@@ -311,18 +322,28 @@ impl Ctx<'_> {
 
 /// Builds the size tree under `root`; check `p.cancelled()` afterwards: a cancelled build is partial.
 pub fn build(root: &Path, p: &Progress) -> LensTree {
-    build_with(root, p, SMALL_FILE_BYTES)
+    build_measured(root, p, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000)
+}
+
+/// Like [`build`], with the user's large-file size (bytes) as the distribution's threshold.
+pub fn build_measured(root: &Path, p: &Progress, large_bytes: u64) -> LensTree {
+    build_full(root, p, SMALL_FILE_BYTES, large_bytes)
 }
 
 pub fn build_with(root: &Path, p: &Progress, small_below: u64) -> LensTree {
+    build_full(root, p, small_below, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000)
+}
+
+fn build_full(root: &Path, p: &Progress, small_below: u64, large_bytes: u64) -> LensTree {
+    let hist = Histogram::new(large_bytes);
     let md = fs::symlink_metadata(root).ok().filter(Metadata::is_dir);
     let dev = md.as_ref().map_or(0, MetadataExt::dev);
     let built = md.and_then(|md| {
-        let ctx = Ctx { dev, small_below, seen: Mutex::new(HashSet::new()), found: AtomicU64::new(0), p };
+        let ctx = Ctx { dev, small_below, seen: Mutex::new(HashSet::new()), found: AtomicU64::new(0), hist: &hist, p };
         walk_dir(root, md.ino(), own_bytes(&md), &ctx)
     });
     let nodes = built.map_or_else(Vec::new, |b| flatten(b, root));
-    LensTree { nodes, root_path: root.to_path_buf(), dev }
+    LensTree { nodes, root_path: root.to_path_buf(), dev, distribution: hist.summary() }
 }
 
 /// A directory node. `ino` and `own` are what the parent's listing reported, kept when the directory cannot be
@@ -341,6 +362,7 @@ fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
     // Files are classified inline (no system call left to make for them); directories are walked in parallel.
     let (mut small_n, mut small_bytes, mut found) = (0u32, 0u64, 0u64);
     let mut subdirs = Vec::new();
+    let mut batch = ctx.hist.batch();
     for e in &dir.entries {
         match e.kind {
             FsKind::Dir if e.mount_point => {}
@@ -348,6 +370,11 @@ fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
             _ if !ctx.first_link(e) => {}
             kind => {
                 found += e.alloc;
+                // Logical and allocated size of every regular file, before small ones are folded. A dataless
+                // iCloud placeholder holds no data on this disk and is not a file of this size.
+                if kind == FsKind::File && e.flags & fsenum::SF_DATALESS == 0 {
+                    batch.add(e.len, e.alloc);
+                }
                 if kind == FsKind::File && e.alloc >= ctx.small_below {
                     b.size += e.alloc;
                     b.items += 1;
@@ -367,6 +394,7 @@ fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
             }
         }
     }
+    drop(batch);
     ctx.found.fetch_add(found, Ordering::Relaxed);
     let sub = |e: &&Ent| -> Option<Built> {
         let child = path.join(dir.name(e));
@@ -416,6 +444,7 @@ fn measure(path: &Path, own: u64, ctx: &Ctx) -> Option<(u64, u32)> {
     }
     let (mut bytes, mut items) = (0u64, 0u32);
     let mut subdirs = Vec::new();
+    let mut batch = ctx.hist.batch();
     for e in &dir.entries {
         match e.kind {
             FsKind::Dir if e.mount_point => {}
@@ -423,10 +452,14 @@ fn measure(path: &Path, own: u64, ctx: &Ctx) -> Option<(u64, u32)> {
             _ if ctx.first_link(e) => {
                 bytes += e.alloc;
                 items += 1;
+                if e.kind == FsKind::File && e.flags & fsenum::SF_DATALESS == 0 {
+                    batch.add(e.len, e.alloc);
+                }
             }
             _ => {}
         }
     }
+    drop(batch);
     ctx.found.fetch_add(bytes, Ordering::Relaxed);
     let (sb, si) =
         subdirs.par_iter().filter_map(|p| measure(p, 0, ctx)).reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
@@ -675,6 +708,44 @@ mod tests {
         assert_eq!(roots[1].path, volumes.join("Externo"));
         assert!(roots[0].total > 0 && roots[0].used <= roots[0].total);
         assert_eq!(roots_in(&home, &home.join("missing")).len(), 1);
+    }
+
+    #[test]
+    fn distribution_counts_every_file_the_walk_sees() {
+        let (_t, root) = tmp();
+        write(&root.join("a/big.bin"), 4 * KB64);
+        write(&root.join("a/tiny.txt"), 1000);
+        write(&root.join("a/.hidden"), 500);
+        write(&root.join("a/empty"), 0);
+        write(&root.join("a/b/other.bin"), 3 * KB64);
+        write(&root.join("a/b/h.bin"), 2 * KB64);
+        fs::hard_link(root.join("a/b/h.bin"), root.join("z-link.bin")).unwrap();
+        // Inside a package: leaves of the tree, but still files on disk.
+        write(&root.join("Foo.app/Contents/x.dat"), 700);
+        std::os::unix::fs::symlink(root.join("a/big.bin"), root.join("sym")).unwrap();
+        let t = tree(&root);
+        let d = t.distribution();
+        let logical = (4 * KB64 + 1000 + 500 + 3 * KB64 + 2 * KB64 + 700) as u64;
+        assert_eq!(d.files, 7, "big, tiny, .hidden, empty, other, h (once), x.dat");
+        assert_eq!(d.logical_bytes, logical);
+        assert_eq!(d.empty, 1);
+        assert_eq!(d.largest, 4 * KB64 as u64);
+        assert_eq!(d.threshold, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000);
+        let custom = build_measured(&root, &Progress::silent(), 100_000);
+        assert_eq!(custom.distribution().threshold, 100_000);
+        assert_eq!(custom.distribution().files, d.files);
+    }
+
+    #[test]
+    fn distribution_of_an_empty_directory_is_all_zeros() {
+        let (_t, root) = tmp();
+        let d = tree(&root).distribution().clone();
+        assert_eq!((d.files, d.bytes, d.logical_bytes, d.mean, d.median, d.largest), (0, 0, 0, 0, 0, 0));
+        for v in [d.top1_share, d.top10_share, d.gini] {
+            assert!(v.is_finite() && v == 0.0);
+        }
+        // A root that cannot be read has no tree and an empty distribution.
+        assert_eq!(tree(&root.join("nope")).distribution().files, 0);
     }
 
     #[test]

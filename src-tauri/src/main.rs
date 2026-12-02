@@ -118,6 +118,7 @@ fn main() {
             cmd_lens::lens_roots,
             cmd_lens::lens_scan,
             cmd_lens::lens_children,
+            cmd_lens::lens_distribution,
             cmd_lens::lens_select_review,
             cmd_lens::lens_icon,
             cmd_lens::lens_reveal,

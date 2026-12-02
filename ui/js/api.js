@@ -98,6 +98,7 @@ export const api = {
   lensRoots: () => call('lens_roots'),
   lensScan: (root) => call('lens_scan', { root }),
   lensChildren: (nodeId) => call('lens_children', { nodeId }),
+  lensDistribution: () => call('lens_distribution'),
   lensReview: (nodeIds) => call('lens_select_review', { nodeIds }),
   cloudScan: () => call('cloud_scan'),
   cloudEvict: (ids) => call('cloud_evict', { ids }),
