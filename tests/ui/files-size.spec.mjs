@@ -132,3 +132,19 @@ test.describe('size distribution', () => {
     await expect(distButton(page)).toHaveCount(0);
   });
 });
+
+test('a distribution of a few files still draws and answers the keyboard', async ({ page }) => {
+  const few = JSON.stringify({ files: 4, bytes: 4e6, logicalBytes: 4e6, empty: 0, mean: 1e6, median: 1e6, p90: 2e6, p99: 2e6, largest: 2e6,
+    halfSpaceAt: 1e6, top1Share: 0.5, top10Share: 0.5, gini: 0.25,
+    bins: [0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10].map((lo, i) => ({ lo, hi: i === 8 ? null : (lo || 100) * 10, files: i === 4 ? 4 : 0, bytes: i === 4 ? 4e6 : 0 })),
+    curve: [{ files: 0, space: 0 }, { files: 0.25, space: 0.5 }, { files: 1, space: 1 }], threshold: 70e6, aboveFiles: 0, aboveBytes: 0 });
+  await boot(page, files(`files_distribution: () => (${few})`));
+  await analyze(page);
+  await distButton(page).click();
+  await expect(page.locator('.dz-hit')).toHaveCount(9);
+  await expect(page.locator('.dz-large')).toHaveCount(0);
+  await page.locator('.dz-row .dz-svg').focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(page.locator('.dz-row .dz-tip')).toBeVisible();
+  await expect(page.locator('.dz-row .dz-tip')).not.toContainText('NaN');
+});

@@ -232,7 +232,8 @@ function curveChart(d) {
     svg.addEventListener('keydown', (e) => {
       if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
       e.preventDefault();
-      cursor = cursor < 0 ? keySteps.indexOf(0.01) : Math.max(0, Math.min(keySteps.length - 1, cursor + (e.key === 'ArrowRight' ? 1 : -1)));
+      // First press: the 1 % point (or the first step shown, when the axis starts above it, with very few files).
+      cursor = cursor < 0 ? Math.max(0, keySteps.indexOf(0.01)) : Math.max(0, Math.min(keySteps.length - 1, cursor + (e.key === 'ArrowRight' ? 1 : -1)));
       at(keySteps[cursor]);
     });
     const old = host.querySelector('svg');
