@@ -217,8 +217,7 @@ fn build(app: &AppHandle, lang: Lang) -> tauri::Result<Rows> {
         &[&header, &disk, &memory, &trash, &sep()?, &open, &smart, &empty, &sep()?, &prefs, &quit],
     )?;
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(Image::new(ICON, ICON_SIDE, ICON_SIDE))
-        .icon_as_template(true)
+        .icon_templated(Image::new(ICON, ICON_SIDE, ICON_SIDE))
         .tooltip("Limpae")
         .menu(&menu)
         .show_menu_on_left_click(true)
