@@ -70,7 +70,7 @@ pub async fn clutter_locations(state: State<'_, Shared>) -> Result<Vec<LocationD
 pub async fn scan_duplicates(app: AppHandle, state: State<'_, Shared>, location: usize) -> Result<ScanResult, String> {
     run_scan(app, &state, "duplicates", move |st, p| {
         let root = resolve(st, location)?;
-        let groups = clutter::duplicates(&root, DUP_MIN_BYTES, p);
+        let groups = clutter::duplicates_indexed(&root, DUP_MIN_BYTES, p);
         store(st, TASK_DUPLICATES, groups, p)
     })
     .await
@@ -97,7 +97,7 @@ pub async fn scan_download_dups(app: AppHandle, state: State<'_, Shared>) -> Res
 pub async fn scan_similar(app: AppHandle, state: State<'_, Shared>, location: usize) -> Result<ScanResult, String> {
     run_scan(app, &state, "similar", move |st, p| {
         let root = resolve(st, location)?;
-        let groups = clutter::similar_images(&root, p);
+        let groups = clutter::similar_images_indexed(&root, p);
         store(st, Task::Other("similar"), groups, p)
     })
     .await
@@ -124,7 +124,7 @@ pub async fn scan_large_at(
     let min_bytes = min_mb.clamp(10, 100_000) * 1_000_000;
     run_scan(app, &state, "large", move |st, p| {
         let root = resolve(st, location)?;
-        let groups = clutter::large_old(&root, min_bytes, p);
+        let groups = clutter::large_old_indexed(&root, min_bytes, p);
         store(st, Task::Other("large_at"), groups, p)
     })
     .await

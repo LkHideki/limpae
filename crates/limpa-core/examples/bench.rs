@@ -20,7 +20,9 @@ fn peak_rss_mb() -> f64 {
 fn main() {
     let home = std::env::home_dir().expect("home");
     let which: Vec<String> = std::env::args().skip(1).collect();
-    let all = ["junk", "large", "lens", "dups"];
+    // `files` is Files' Analyze on the home folder (Large and old, Duplicates, Similar images), sharing one walk;
+    // `files-separate` runs the same three steps with a walk each.
+    let all = ["junk", "large", "lens", "dups", "files", "files-separate"];
     let run: Vec<&str> = if which.is_empty() {
         all.to_vec()
     } else {
@@ -46,10 +48,25 @@ fn main() {
                 let g = limpa_core::clutter::duplicates(&home, 1 << 20, &p);
                 (g.iter().map(|g| g.items.len()).sum(), g.iter().flat_map(|g| &g.items).map(|i| i.size).sum())
             }
+            "files" | "files-separate" => {
+                use limpa_core::clutter;
+                let g = if name == "files" {
+                    let mut g = clutter::large_old_indexed(&home, 50_000_000, &p);
+                    g.extend(clutter::duplicates_indexed(&home, 100_000, &p));
+                    g.extend(clutter::similar_images_indexed(&home, &p));
+                    g
+                } else {
+                    let mut g = clutter::large_old(&home, 50_000_000, &p);
+                    g.extend(clutter::duplicates(&home, 100_000, &p));
+                    g.extend(clutter::similar_images(&home, &p));
+                    g
+                };
+                (g.iter().map(|g| g.items.len()).sum(), g.iter().flat_map(|g| &g.items).map(|i| i.size).sum())
+            }
             _ => unreachable!(),
         };
         println!(
-            "{name:6} {:7.2}s  items={items:<8} size={:8.2}GB  peak_rss={:.0}MB",
+            "{name:14} {:7.2}s  items={items:<8} size={:8.2}GB  peak_rss={:.0}MB",
             t.elapsed().as_secs_f64(),
             bytes as f64 / 1e9,
             peak_rss_mb()

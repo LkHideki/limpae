@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 engine() {
     cargo build -q -p limpa-core --release --example bench
     echo "== engine (real home, read-only)"
-    for s in junk large dups lens; do target/release/examples/bench "$s"; done
+    for s in junk large dups lens files; do target/release/examples/bench "$s"; done
 }
 
 webkit_pids() { pgrep -f 'com.apple.WebKit.(WebContent|GPU|Networking)' | sort -n || true; }

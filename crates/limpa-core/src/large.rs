@@ -75,7 +75,11 @@ pub fn scan_large(home: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
     let Ok(md) = fs::metadata(home) else { return Vec::new() };
     let found = AtomicU64::new(0);
     let files = walk(home, true, md.dev(), min_bytes, &found, p);
+    group_files(files)
+}
 
+/// Large files (path, allocated bytes) as items grouped by kind, biggest first.
+pub(crate) fn group_files(files: Vec<(PathBuf, u64)>) -> Vec<Group> {
     let mut groups: Vec<Vec<Item>> = KINDS.iter().map(|_| Vec::new()).collect();
     for (path, bytes) in files {
         let mut item = Item::new(path, bytes, Policy::MoveToTrash);

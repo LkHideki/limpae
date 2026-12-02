@@ -306,7 +306,11 @@ fn pick_original(set: &[Cand]) -> usize {
 /// Sets of byte-identical files of at least `min_bytes` allocated under `root`, one [`Group`] per set (`dup-<n>`),
 /// largest reclaimable space first. The suggested original is the first item, noted "Original sugerido".
 pub fn duplicates(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
-    let cands = dedup_inodes(walk_files(root, true, &|_, e| e.alloc >= min_bytes, p));
+    duplicates_in(walk_files(root, true, &|_, e| e.alloc >= min_bytes, p), p)
+}
+
+fn duplicates_in(cands: Vec<Cand>, p: &Progress) -> Vec<Group> {
+    let cands = dedup_inodes(cands);
     if p.cancelled() {
         return Vec::new();
     }
@@ -411,7 +415,11 @@ fn cluster(hashes: &[u64]) -> Vec<Vec<usize>> {
 /// call it off the main thread.
 pub fn similar_images(root: &Path, p: &Progress) -> Vec<Group> {
     let is_image = |path: &Path, e: &Ent| e.alloc > IMAGE_MIN_BYTES && is_image_path(path);
-    let mut cands = dedup_inodes(walk_files(root, true, &is_image, p));
+    similar_in(walk_files(root, true, &is_image, p), p)
+}
+
+fn similar_in(cands: Vec<Cand>, p: &Progress) -> Vec<Group> {
+    let mut cands = dedup_inodes(cands);
     if p.cancelled() {
         return Vec::new();
     }
@@ -759,7 +767,86 @@ pub fn volumes_in(home: &Path, volumes_dir: &Path) -> Vec<(String, PathBuf, u64,
 /// Large and old for any location: `large::scan_large`, minus the reserved top-level folders of an external volume
 /// (the guard would refuse them).
 pub fn large_old(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
-    let groups = large::scan_large(root, min_bytes, p);
+    volume_user_files(root, large::scan_large(root, min_bytes, p))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One walk for Files' Analyze
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Files' Analyze runs Large and old, Duplicates and Similar images back to back over the same location, and each
+/// walked it again with the same rules. Large and old (always the first step) walks once and keeps every regular
+/// file of at least this size; the next two steps filter that list when it is recent and for the same root.
+const INDEX_MIN_BYTES: u64 = 100_000;
+const INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+struct FileIndex {
+    root: PathBuf,
+    at: std::time::Instant,
+    files: Vec<Cand>,
+}
+
+static INDEX: std::sync::Mutex<Option<FileIndex>> = std::sync::Mutex::new(None);
+
+fn index() -> std::sync::MutexGuard<'static, Option<FileIndex>> {
+    INDEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Forgets the shared listing (after a removal it no longer describes the disk).
+pub fn invalidate_index() {
+    *index() = None;
+}
+
+/// Files of the last [`large_old_indexed`] walk of `root` passing `keep`, or a fresh walk when there is none, it is
+/// older than [`INDEX_TTL`], or it was for another location. `release` drops the listing afterwards.
+fn indexed(root: &Path, keep: &(dyn Fn(&Cand) -> bool + Sync), release: bool, p: &Progress) -> Vec<Cand> {
+    let mut slot = index();
+    let fresh = slot.as_ref().is_some_and(|i| i.root == root && i.at.elapsed() < INDEX_TTL);
+    let out = if fresh {
+        slot.as_ref().map(|i| i.files.iter().filter(|c| keep(c)).cloned().collect()).unwrap_or_default()
+    } else {
+        drop(slot.take());
+        drop(slot);
+        let all = walk_files(root, true, &|_, e| e.alloc >= INDEX_MIN_BYTES, p);
+        slot = index();
+        all.into_iter().filter(|c| keep(c)).collect()
+    };
+    if release {
+        *slot = None;
+    }
+    out
+}
+
+/// [`large_old`] that also keeps its walk for the [`duplicates_indexed`] and [`similar_images_indexed`] steps.
+pub fn large_old_indexed(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
+    invalidate_index();
+    let files = walk_files(root, true, &|_, e| e.alloc >= INDEX_MIN_BYTES.min(min_bytes), p);
+    if p.cancelled() {
+        return Vec::new();
+    }
+    let large: Vec<(PathBuf, u64)> =
+        files.iter().filter(|c| c.alloc >= min_bytes).map(|c| (c.path.clone(), c.alloc)).collect();
+    *index() = Some(FileIndex { root: root.to_path_buf(), at: std::time::Instant::now(), files });
+    volume_user_files(root, large::group_files(large))
+}
+
+/// [`duplicates`] over the shared listing when it is fresh (`min_bytes` must be at least [`INDEX_MIN_BYTES`]).
+pub fn duplicates_indexed(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
+    if min_bytes < INDEX_MIN_BYTES {
+        return duplicates(root, min_bytes, p);
+    }
+    let cands = indexed(root, &|c| c.alloc >= min_bytes, false, p);
+    duplicates_in(cands, p)
+}
+
+/// [`similar_images`] over the shared listing when it is fresh; the last step, so the listing is released.
+pub fn similar_images_indexed(root: &Path, p: &Progress) -> Vec<Group> {
+    let cands = indexed(root, &|c| c.alloc > IMAGE_MIN_BYTES && is_image_path(&c.path), true, p);
+    similar_in(cands, p)
+}
+
+/// On an external volume, only items outside its reserved top-level folders; none on a backup disk.
+fn volume_user_files(root: &Path, groups: Vec<Group>) -> Vec<Group> {
     if !is_volume_root(root) {
         return groups;
     }
@@ -824,6 +911,29 @@ mod tests {
     }
 
     // ---- duplicates ----
+
+    /// Files' Analyze shares one walk; the three steps must find exactly what their own walks find.
+    #[test]
+    fn indexed_steps_match_their_own_walks() {
+        let (_t, home) = fake_home();
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        write_bytes(&home.join("Documents/a.bin"), &data);
+        write_bytes(&home.join("Downloads/a copy.bin"), &data);
+        write_bytes(&home.join("Movies/big.mov"), &vec![3u8; 12_000_000]);
+        write_bytes(&home.join("Documents/small.txt"), &[1u8; 1000]);
+        let p = Progress::silent();
+        let paths = |g: &[Group]| -> Vec<Vec<PathBuf>> {
+            g.iter().map(|g| g.items.iter().map(|i| i.path.clone()).collect()).collect()
+        };
+        let large = large_old_indexed(&home, 10_000_000, &p);
+        assert_eq!(paths(&large), paths(&large_old(&home, 10_000_000, &p)));
+        assert!(index().is_some(), "kept for the next steps");
+        assert_eq!(paths(&duplicates_indexed(&home, 100_000, &p)), paths(&duplicates(&home, 100_000, &p)));
+        assert_eq!(paths(&similar_images_indexed(&home, &p)), paths(&similar_images(&home, &p)));
+        assert!(index().is_none(), "released after the last step");
+        // Without a recent listing each step walks on its own.
+        assert_eq!(paths(&duplicates_indexed(&home, 100_000, &p)), paths(&duplicates(&home, 100_000, &p)));
+    }
 
     #[test]
     fn finds_identical_files_not_same_size_different_content() {

@@ -280,6 +280,9 @@ pub(crate) fn run_removal_with(st: &AppState, items: &[(u64, Item)], opts: Remov
         let undo = trashed.then(|| batch.clone());
         by_id.insert(*id, OutcomeDto { id: *id, ok: o.ok, freed, error: o.error, undo });
     }
+    if !done.is_empty() {
+        limpa_core::clutter::invalidate_index();
+    }
     lock(&st.registry).forget(&done);
     by_id
 }
