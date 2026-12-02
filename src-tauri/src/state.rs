@@ -38,7 +38,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Result<Self, String> {
-        let home = std::env::home_dir().ok_or("Não foi possível localizar a pasta pessoal do usuário.")?;
+        let home = limpa_core::guard::account_home().ok_or("Não foi possível localizar a pasta pessoal do usuário.")?;
         Ok(Self::with_home(home))
     }
 

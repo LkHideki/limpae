@@ -725,7 +725,7 @@ pub fn downloads(home: &Path, p: &Progress) -> Vec<Group> {
 /// (name, root, free bytes, total bytes) of the places that can be scanned: the home folder, then every mounted
 /// volume under `/Volumes` except the boot disk's alias and Time Machine disks.
 pub fn volumes() -> Vec<(String, PathBuf, u64, u64)> {
-    let Some(home) = std::env::home_dir() else { return Vec::new() };
+    let Some(home) = crate::guard::account_home() else { return Vec::new() };
     volumes_in(&home, Path::new("/Volumes"))
 }
 

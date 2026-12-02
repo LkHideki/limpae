@@ -172,6 +172,26 @@ fn volume_trash_entry(real: &Path, root: &Path, uid: u32) -> bool {
     real.parent() == Some(root.join(".Trashes").join(uid.to_string()).as_path()) && !is_backup_volume(root)
 }
 
+/// The account's home folder from the user database (`getpwuid_r`), not from `$HOME`: every removal boundary is
+/// drawn around it, and an environment variable (`HOME=/` from a launcher or script) must not widen it. `None` when
+/// the record is missing or names `/` or something that is not a directory.
+pub fn account_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: zeroed passwd is a valid out-parameter; getpwuid_r fills it with pointers into `buf`.
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: all pointers are valid for the sizes passed; `res` is set to `&pw` on success, null otherwise.
+    let rc = unsafe { libc::getpwuid_r(current_uid(), &raw mut pw, buf.as_mut_ptr(), buf.len(), &raw mut res) };
+    if rc != 0 || res.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: on success pw_dir points to a NUL-terminated string inside `buf`, which outlives this borrow.
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(pw.pw_dir) }.to_bytes()));
+    (dir.is_absolute() && dir != Path::new("/") && fs::metadata(&dir).is_ok_and(|m| m.is_dir())).then_some(dir)
+}
+
 fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
@@ -435,6 +455,12 @@ mod tests {
         let vm = f.home.join("Documents/disk.sparsebundle");
         fs::create_dir_all(&vm).unwrap();
         assert!(f.guard.check(&vm, &Policy::MoveToTrash).is_ok(), "an ordinary disk image stays removable");
+    }
+
+    #[test]
+    fn account_home_comes_from_the_user_database() {
+        let home = account_home().expect("the test user has a home folder");
+        assert!(home.is_absolute() && home != Path::new("/"));
     }
 
     #[test]
