@@ -96,6 +96,11 @@ const HOME_FORBIDDEN: &[&str] = &[
     "Library/Mail",
     "Library/Messages",
     "Library/Photos",
+    "Library/Application Support/AddressBook",
+    "Library/Application Support/com.apple.TCC",
+    // Limpae's own state: the action log, the undo journal and the settings that hold the ignore list.
+    "Library/Logs/Limpae",
+    "Library/Application Support/br.com.limpae",
     ".ssh",
     ".gnupg",
 ];
@@ -133,6 +138,19 @@ fn external_volume(real: &Path) -> Option<PathBuf> {
     let root = Path::new("/Volumes").join(name);
     let dev = fs::symlink_metadata(&root).ok().filter(|m| m.is_dir())?.dev();
     (dev != fs::metadata("/").ok()?.dev()).then_some(root)
+}
+
+/// A Time Machine network backup: a `.backupbundle`, or a `.sparsebundle` carrying Time Machine's machine id. Such
+/// images sit on a share without the `Backups.backupdb` marker [`is_backup_volume`] looks for.
+fn in_time_machine_bundle(real: &Path) -> bool {
+    real.ancestors().any(|a| {
+        let ext = a.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("backupbundle") => true,
+            Some("sparsebundle") => fs::symlink_metadata(a.join("com.apple.TimeMachine.MachineID.plist")).is_ok(),
+            _ => false,
+        }
+    })
 }
 
 /// Time Machine destinations are never touched, whatever is inside.
@@ -279,7 +297,9 @@ impl Guard {
         if self.protected.iter().any(|p| p.starts_with(&real) || starts_with_nocase(p, &real)) {
             return Err(GuardError::Protected);
         }
-        if self.forbidden.iter().any(|f| real.starts_with(f) || starts_with_nocase(&real, f)) {
+        if self.forbidden.iter().any(|f| real.starts_with(f) || starts_with_nocase(&real, f))
+            || in_time_machine_bundle(&real)
+        {
             return Err(GuardError::Forbidden);
         }
 
@@ -389,6 +409,32 @@ mod tests {
         }
         let real = f.guard.check(&f.home.join("Library/Caches/COM.FOO"), &Policy::MoveToTrash).unwrap();
         assert_eq!(real, f.home.join("Library/Caches/com.foo"), "resolved to the stored spelling");
+    }
+
+    #[test]
+    fn own_state_contacts_and_time_machine_bundles_are_forbidden() {
+        let f = fixture();
+        for d in [
+            "Library/Logs/Limpae",
+            "Library/Application Support/br.com.limpae",
+            "Library/Application Support/AddressBook",
+        ] {
+            fs::create_dir_all(f.home.join(d)).unwrap();
+            fs::write(f.home.join(d).join("x"), b"x").unwrap();
+            assert_eq!(
+                f.guard.check(&f.home.join(d).join("x"), &Policy::MoveToTrash),
+                Err(GuardError::Forbidden),
+                "{d}"
+            );
+        }
+        let tm = f.home.join("Documents/Mac.sparsebundle");
+        fs::create_dir_all(tm.join("bands")).unwrap();
+        fs::write(tm.join("com.apple.TimeMachine.MachineID.plist"), b"x").unwrap();
+        assert_eq!(f.guard.check(&tm, &Policy::MoveToTrash), Err(GuardError::Forbidden));
+        assert_eq!(f.guard.check(&tm.join("bands"), &Policy::MoveToTrash), Err(GuardError::Forbidden));
+        let vm = f.home.join("Documents/disk.sparsebundle");
+        fs::create_dir_all(&vm).unwrap();
+        assert!(f.guard.check(&vm, &Policy::MoveToTrash).is_ok(), "an ordinary disk image stays removable");
     }
 
     #[test]
