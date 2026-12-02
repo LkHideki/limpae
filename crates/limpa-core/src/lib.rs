@@ -27,6 +27,7 @@ pub mod running;
 pub mod security;
 pub mod settings;
 pub mod size;
+pub mod sizestats;
 pub mod trashes;
 pub mod undo;
 
