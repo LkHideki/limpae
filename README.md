@@ -39,7 +39,7 @@ No antivirus and no telemetry. Limpae makes no network requests of its own; ever
 - **Disk Map.** An interactive bubble map of what is using your disk, with Finder-style navigation, Quick Look and reveal-in-Finder.
 - **Junk.** User caches and logs, Xcode and package-manager caches, AI tool leftovers, broken preferences and login items, iOS backups, Mail attachments, and Trash bins on external volumes.
 - **App manager.** Uninstall apps together with the leftovers in `~/Library`, find orphaned leftovers, installers, unused apps and available updates.
-- **Files.** Large and old files, exact duplicates, similar images (best copy pre-marked) and a per-app view of Downloads.
+- **Files.** Large and old files (from any size you choose, 10 MB to 100 GB), exact duplicates, similar images (best copy pre-marked), a per-app view of Downloads, and a size distribution of everything analyzed: files and space per size range, how concentrated the space is, median and percentiles.
 - **Security, without an antivirus.** Security posture checks (Gatekeeper, SIP, FileVault, firewall, XProtect age, updates), app permissions you can review and revoke, and privacy traces.
 - **Speed.** Background agents and login items with code-signature checks, a live system monitor and Time Machine snapshot thinning.
 - **Menu bar extra.** Health, free space, memory pressure and Trash size at a glance, as a native menu that costs nothing while closed.
@@ -56,7 +56,7 @@ No antivirus and no telemetry. Limpae makes no network requests of its own; ever
 | **Security** | Security posture, app permissions (TCC) and privacy traces. Read-only checks; fixes open the right Settings pane. |
 | **Speed** | Background agents, login items, live monitor, snapshots. |
 | **Apps** | Uninstaller, updater, leftovers, installers, vendor view. |
-| **Files** | Large and old files, duplicates, similar images, Downloads, and iCloud downloads ("Remove from Mac" evicts the local copy; nothing is deleted from iCloud). |
+| **Files** | Large and old files (your own size threshold), duplicates, similar images, Downloads, iCloud downloads ("Remove from Mac" evicts the local copy; nothing is deleted from iCloud), and a size-distribution view with charts and tables. |
 | **Disk Map** | Visual map of what uses your disk. |
 | **Toolbox** | Every tool in one place, with favorites and a screen cleaning mode. |
 | **Health** | Mac health score with recommendations. |
