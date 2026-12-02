@@ -24,9 +24,7 @@
 //! that Crítica. Any `critical` factor caps the score at 59, so a Mac with a critical problem is never "Boa"
 //! just because everything else is fine.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -426,29 +424,9 @@ pub fn friendly_model(model: &str) -> String {
 
 /// Runs a system tool and returns its stdout, or `None` if it cannot start, fails, or exceeds `timeout`
 /// (the child is then killed).
+/// Output is drained while the child runs, so a tool that prints more than a pipe buffer cannot stall into a timeout.
 fn run_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
-    Some(out)
+    crate::security::run_capture(program, args, timeout).map(|c| c.stdout)
 }
 
 /// `spctl --status`: "assessments enabled" / "assessments disabled".
@@ -779,11 +757,18 @@ mod tests {
 
     #[test]
     fn timeout_kills_slow_tools_and_missing_tools_are_none() {
-        let t = Instant::now();
+        let t = std::time::Instant::now();
         assert_eq!(run_with_timeout("/bin/sleep", &["5"], Duration::from_millis(100)), None);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(run_with_timeout("/nonexistent/tool", &[], Duration::from_secs(1)), None);
         assert_eq!(run_with_timeout("/bin/echo", &["oi"], Duration::from_secs(2)).as_deref(), Some("oi\n"));
+    }
+
+    /// A tool that prints more than a pipe buffer (64 KB) must finish, not stall until the timeout kills it.
+    #[test]
+    fn large_output_does_not_stall_into_timeout() {
+        let out = run_with_timeout("/usr/bin/head", &["-c", "300000", "/dev/zero"], Duration::from_secs(5));
+        assert_eq!(out.map(|o| o.len()), Some(300_000));
     }
 
     #[test]

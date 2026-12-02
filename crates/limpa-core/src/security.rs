@@ -8,6 +8,7 @@ pub mod posture;
 pub mod privacy;
 pub mod tcc;
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ pub struct Captured {
 const MAX_CAPTURE: u64 = 8_000_000;
 const POLL: Duration = Duration::from_millis(10);
 
-fn read_capped(mut r: impl Read) -> String {
+pub(crate) fn read_capped(mut r: impl Read) -> String {
     let mut buf = Vec::new();
     let _ = (&mut r).take(MAX_CAPTURE).read_to_end(&mut buf);
     // Drain the rest so the process never blocks writing into a full pipe.
@@ -34,7 +35,7 @@ fn read_capped(mut r: impl Read) -> String {
 
 /// Runs `program` (absolute path) with `args`, without a shell. `None` if it did not start or exceeded `timeout`
 /// (in which case the process is terminated).
-pub fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<Captured> {
+pub fn run_capture<S: AsRef<OsStr>>(program: &str, args: &[S], timeout: Duration) -> Option<Captured> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -72,7 +73,7 @@ mod tests {
         let r = run_capture("/bin/echo", &["olá"], Duration::from_secs(3)).unwrap();
         assert!(r.ok);
         assert_eq!(r.stdout.trim(), "olá");
-        let f = run_capture("/usr/bin/false", &[], Duration::from_secs(3)).unwrap();
+        let f = run_capture::<&str>("/usr/bin/false", &[], Duration::from_secs(3)).unwrap();
         assert!(!f.ok);
     }
 
@@ -116,6 +117,6 @@ mod tests {
 
     #[test]
     fn missing_program_is_none() {
-        assert!(run_capture("/nonexistent/bin/x", &[], Duration::from_secs(1)).is_none());
+        assert!(run_capture::<&str>("/nonexistent/bin/x", &[], Duration::from_secs(1)).is_none());
     }
 }

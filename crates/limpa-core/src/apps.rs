@@ -181,17 +181,15 @@ fn embedded_bundle_ids(app: &Path) -> HashSet<String> {
     out
 }
 
-/// `com.apple.security.application-groups` from the code signature; empty when unsigned or unreadable.
+/// `com.apple.security.application-groups` from the code signature; empty when unsigned, unreadable, or when
+/// `codesign` does not answer in time (a bundle on a hung volume must not freeze the scan thread).
 fn entitlement_groups(app: &Path) -> HashSet<String> {
-    let Ok(out) = std::process::Command::new("/usr/bin/codesign")
-        .args(["-d", "--entitlements", "-", "--xml"])
-        .arg(app)
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
+    const CODESIGN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    let args = [OsStr::new("-d"), OsStr::new("--entitlements"), OsStr::new("-"), OsStr::new("--xml"), app.as_os_str()];
+    let Some(out) = crate::security::run_capture("/usr/bin/codesign", &args, CODESIGN_TIMEOUT) else {
         return HashSet::new();
     };
-    plist::Value::from_reader_xml(out.stdout.as_slice())
+    plist::Value::from_reader_xml(out.stdout.as_bytes())
         .ok()
         .and_then(|v| v.into_dictionary())
         .and_then(|mut d| d.remove("com.apple.security.application-groups"))

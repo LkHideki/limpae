@@ -52,10 +52,8 @@ pub trait Runner: Sync {
 
 pub struct SystemRunner;
 
-fn read_all(mut src: impl Read) -> String {
-    let mut buf = Vec::new();
-    let _ = src.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+fn read_all(src: impl Read) -> String {
+    crate::security::read_capped(src)
 }
 
 impl Runner for SystemRunner {
