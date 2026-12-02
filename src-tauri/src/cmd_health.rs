@@ -27,7 +27,21 @@ const SECURITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 type Security = (Option<bool>, Option<bool>, Option<bool>);
 
-static TRASH: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+/// Past [`TRASH_TTL`], a Trash folder whose own mtime has not moved is not walked again, up to this age: items
+/// are added to and removed from the top level (which updates that mtime), almost never changed in place.
+const TRASH_UNCHANGED_MAX: Duration = Duration::from_secs(3600);
+
+/// The Trash folder's (inode, mtime in ns).
+type Stamp = Option<(u64, i128)>;
+
+/// When the walk ran, the folder's stamp at that moment, and the bytes found.
+static TRASH: Mutex<Option<(Instant, Stamp, u64)>> = Mutex::new(None);
+
+fn trash_stamp(dir: &Path) -> Stamp {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(dir).ok()?;
+    Some((md.ino(), i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec())))
+}
 static SECURITY: Mutex<Option<(Instant, Security)>> = Mutex::new(None);
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -41,17 +55,23 @@ pub(crate) fn unix_now() -> u64 {
 /// Size of `~/.Trash`. A cached value younger than `max_age` is reused; `None` walks the folder now and
 /// `Some(Duration::MAX)` never walks (returns whatever was cached, however old).
 pub(crate) fn trash_bytes(home: &Path, max_age: Option<Duration>) -> Option<u64> {
+    let dir = home.join(".Trash");
     let cached = *locked(&TRASH);
-    if let (Some((at, bytes)), Some(max)) = (cached, max_age)
-        && at.elapsed() <= max
-    {
-        return Some(bytes);
+    if let (Some((at, stamp, bytes)), Some(max)) = (cached, max_age) {
+        if at.elapsed() <= max {
+            return Some(bytes);
+        }
+        if stamp.is_some() && at.elapsed() <= TRASH_UNCHANGED_MAX && trash_stamp(&dir) == stamp {
+            return Some(bytes);
+        }
     }
     if max_age == Some(Duration::MAX) {
-        return cached.map(|(_, b)| b);
+        return cached.map(|(_, _, b)| b);
     }
-    let bytes = alloc_size(&home.join(".Trash"), &AtomicBool::new(false));
-    *locked(&TRASH) = Some((Instant::now(), bytes));
+    // Stamp first: a change during the walk then shows up as a different stamp next time.
+    let stamp = trash_stamp(&dir);
+    let bytes = alloc_size(&dir, &AtomicBool::new(false));
+    *locked(&TRASH) = Some((Instant::now(), stamp, bytes));
     Some(bytes)
 }
 
@@ -194,7 +214,14 @@ mod tests {
         std::fs::write(home.join(".Trash/b"), vec![1u8; 400_000]).unwrap();
         assert_eq!(trash_bytes(&home, Some(TRASH_TTL)), Some(first), "fresh cache reused");
         assert_eq!(trash_bytes(&home, Some(Duration::MAX)), Some(first));
-        assert!(trash_bytes(&home, None).unwrap() > first, "forced walk sees the new file");
+        let second = trash_bytes(&home, None).unwrap();
+        assert!(second > first, "forced walk sees the new file");
+        // Expired but untouched: reused. A new top-level item moves the folder's mtime: walked again.
+        std::fs::write(home.join(".Trash/b"), vec![1u8; 800_000]).unwrap();
+        assert_eq!(trash_bytes(&home, Some(Duration::ZERO)), Some(second), "unchanged folder not walked");
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(home.join(".Trash/c"), vec![1u8; 400_000]).unwrap();
+        assert!(trash_bytes(&home, Some(Duration::ZERO)).unwrap() > second, "changed folder walked again");
         std::fs::remove_dir_all(home).unwrap();
         *locked(&TRASH) = None;
     }
