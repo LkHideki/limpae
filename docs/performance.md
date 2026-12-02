@@ -1,26 +1,34 @@
 # Performance
 
-Measured on 2026-11-08 on the author's Mac (10 cores, APFS, home folder with 335 GB / 823k Disk Map nodes), with
-`scripts/measure.sh`. Everything is read-only. Numbers depend on the disk and on how many files the home holds;
-use them to compare changes on the same machine, not across machines.
+Measured on the author's Mac (10 cores, APFS) with `scripts/measure.sh`. Everything is read-only. Numbers depend on
+the disk and on how many files the home holds; use them to compare changes on the same machine, not across machines.
 
 ## Scanners (release build, warm file-system cache)
 
-| Scanner | Time | Peak memory before | Peak memory now |
+Measured on 2026-12-02, home folder with 372 GB / 1.01 M Disk Map nodes. "Before" is `main` at that date, built and
+run in the same session; ranges are two or more runs.
+
+| Scanner | Before | Now | Peak memory before → now |
 | --- | --- | --- | --- |
-| Junk | 0.5 s | 17 MB | 17 MB |
-| Large files (≥ 50 MB) | 4.8 s | 177 MB | 54 MB |
-| Duplicates (≥ 1 MB) | 6.6 s | 193 MB | 63 MB |
-| Disk Map (whole home) | 28.9 s | 455–521 MB | 285 MB |
+| Junk | 2.0–2.1 s | 0.35–1.6 s | 16 → 20–22 MB |
+| Large files (≥ 50 MB) | 7.8 s | 4.6–4.8 s | 70 → 37–44 MB |
+| Duplicates (≥ 1 MB) | 10.5 s | 5.7–7.2 s | 72 → 42–47 MB |
+| Disk Map (whole home) | 37.8–38.6 s | 23.3–23.7 s | 351–359 → 297–306 MB |
+| Files' Analyze (Large and old, Duplicates, Similar images) | 19.3–20.6 s | 10.7–12.3 s | ≈ 230 MB |
 
-The memory drop comes from walking with detached entries: a `std::fs::DirEntry` keeps its directory stream open,
-and the walkers held a directory's entries while recursing into it, so every open level of every parallel walk
-kept a stream and its buffer alive.
+The walkers were bound by system calls: on `main` the Disk Map spends 38 s of wall time as 8.8 s of user time and
+216 s of kernel time, almost all of it in one `lstat` per entry. They now enumerate with `getattrlistbulk(2)`
+(`crates/limpa-core/src/fsenum.rs`), which returns the type, inode, link count, sizes, mtime and flags of a batch
+of entries in one call: the same scan takes 2.6 s of user time and 119 s of kernel time. File systems without bulk
+support fall back to `read_dir` + `lstat` with the same results.
 
-The Disk Map is bound by system calls, not by our code: 28 s of wall time are 6 s of user time and 145 s of kernel
-time, and kernel time grows with the thread count (59 s with 2 threads, 145 s with 10) while wall time still drops
-(68 s → 28 s). The next step, if it matters, is enumerating with `getattrlistbulk(2)`, which returns names and
-sizes for a batch of entries in one call instead of one `lstat` per entry.
+Files' Analyze ran three walks of the same location in a row; the first step now keeps its listing (files of at
+least 100 KB) for the other two while it is under two minutes old. Duplicates also reuse one hash buffer per thread
+instead of allocating 256 KiB per file.
+
+Earlier (2026-11-08), walking with detached entries cut peak memory of Large files and Duplicates by about two
+thirds: a `std::fs::DirEntry` keeps its directory stream open, and every open level of every parallel walk kept a
+stream and its buffer alive.
 
 ## The app
 
@@ -32,4 +40,6 @@ Main process plus the WebKit processes it starts (the page renders in WebKit's o
 | In the background | 0.0 % | ≈ 220 MB |
 
 The first seconds after launch average about 5 % CPU while the window paints. Continuous animations pause when the
-window loses focus, which is why the background state is at zero.
+window loses focus, which is why the background state is at zero. The system Monitor reads once every 6 s instead
+of every 2 s while the window is visible but unfocused, and the menu bar does not walk the Trash again while the
+folder is unchanged (up to an hour). App figures measured on 2026-11-08.
