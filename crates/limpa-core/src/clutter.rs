@@ -19,6 +19,7 @@ use crate::disk::disk_info;
 use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::large;
 use crate::model::{Group, Item, Policy, Progress};
+use crate::sizestats::{Distribution, Histogram};
 
 /// Directories that are a single document or library to the user; never descended into.
 const PACKAGE_EXTS: &[&str] = &[
@@ -132,61 +133,74 @@ fn skip_top_level(name: &str, volume: bool) -> bool {
 /// Regular files under `root` that satisfy `accept`, with the `large.rs` rules: parallel, no symlinks, one device,
 /// no hidden entries, no packages, no top-level `Library`. Cancelled → whatever was found so far (callers check).
 fn walk_files(root: &Path, skip_top: bool, accept: &(dyn Fn(&Path, &Ent) -> bool + Sync), p: &Progress) -> Vec<Cand> {
+    walk_files_into(root, skip_top, accept, None, p)
+}
+
+/// [`walk_files`] that also adds every regular file it visits (accepted or not) to `hist`.
+fn walk_files_into(
+    root: &Path,
+    skip_top: bool,
+    accept: &(dyn Fn(&Path, &Ent) -> bool + Sync),
+    hist: Option<&Histogram>,
+    p: &Progress,
+) -> Vec<Cand> {
     let Ok(md) = fs::metadata(root) else { return Vec::new() };
     let volume = is_volume_root(root);
     if volume && is_backup_volume(root) {
         return Vec::new();
     }
-    let found = AtomicU64::new(0);
-    walk_dir(root, true, skip_top, volume, md.dev(), accept, &found, p)
+    let w = Walk { volume, dev: md.dev(), accept, hist, found: AtomicU64::new(0), p };
+    walk_dir(root, true, skip_top, &w)
 }
 
-#[allow(clippy::too_many_arguments, reason = "one recursive walker; a context struct would only rename them")]
-fn walk_dir(
-    dir: &Path,
-    is_root: bool,
-    top: bool,
+/// What stays the same for every directory of one walk.
+struct Walk<'a> {
     volume: bool,
     dev: u64,
-    accept: &(dyn Fn(&Path, &Ent) -> bool + Sync),
-    found: &AtomicU64,
-    p: &Progress,
-) -> Vec<Cand> {
-    if p.cancelled() {
+    accept: &'a (dyn Fn(&Path, &Ent) -> bool + Sync),
+    hist: Option<&'a Histogram>,
+    found: AtomicU64,
+    p: &'a Progress,
+}
+
+fn walk_dir(dir: &Path, is_root: bool, top: bool, w: &Walk) -> Vec<Cand> {
+    if w.p.cancelled() {
         return Vec::new();
     }
-    p.report(dir, found.load(Ordering::Relaxed));
+    w.p.report(dir, w.found.load(Ordering::Relaxed));
     let Ok(listing) = fsenum::read_dir(dir, is_root) else { return Vec::new() };
-    if listing.dev != dev {
+    if listing.dev != w.dev {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut subdirs = Vec::new();
     let mut bytes = 0u64;
+    let mut batch = w.hist.map(Histogram::batch);
     for e in &listing.entries {
         let name = listing.name(e);
-        if name.as_encoded_bytes().starts_with(b".") || (top && skip_top_level(&name.to_string_lossy(), volume)) {
+        if name.as_encoded_bytes().starts_with(b".") || (top && skip_top_level(&name.to_string_lossy(), w.volume)) {
             continue;
         }
         let path = dir.join(name);
         match e.kind {
             FsKind::Dir if e.mount_point || is_package(&path) => {}
             FsKind::Dir => subdirs.push(path),
-            // A dataless iCloud placeholder would be downloaded by reading it.
-            FsKind::File if e.flags & fsenum::SF_DATALESS == 0 && accept(&path, e) => {
-                bytes += e.alloc;
-                out.push(Cand { path, alloc: e.alloc, len: e.len, dev, ino: e.ino, mtime: e.mtime });
+            // A dataless iCloud placeholder would be downloaded by reading it, and takes no space here.
+            FsKind::File if e.flags & fsenum::SF_DATALESS == 0 => {
+                if let Some(b) = batch.as_mut() {
+                    b.add(e.len, e.alloc);
+                }
+                if (w.accept)(&path, e) {
+                    bytes += e.alloc;
+                    out.push(Cand { path, alloc: e.alloc, len: e.len, dev: w.dev, ino: e.ino, mtime: e.mtime });
+                }
             }
             _ => {}
         }
     }
-    found.fetch_add(bytes, Ordering::Relaxed);
-    out.extend(
-        subdirs
-            .par_iter()
-            .flat_map_iter(|d| walk_dir(d, false, false, volume, dev, accept, found, p))
-            .collect::<Vec<_>>(),
-    );
+    drop(batch);
+    w.found.fetch_add(bytes, Ordering::Relaxed);
+    out.extend(subdirs.par_iter().flat_map_iter(|d| walk_dir(d, false, false, w)).collect::<Vec<_>>());
     out
 }
 
@@ -823,17 +837,19 @@ fn indexed(root: &Path, keep: &(dyn Fn(&Cand) -> bool + Sync), release: bool, p:
     out
 }
 
-/// [`large_old`] that also keeps its walk for the [`duplicates_indexed`] and [`similar_images_indexed`] steps.
-pub fn large_old_indexed(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
+/// [`large_old`] that also keeps its walk for the [`duplicates_indexed`] and [`similar_images_indexed`] steps, and
+/// returns the size distribution of every file the walk visited (`None` when cancelled).
+pub fn large_old_indexed(root: &Path, min_bytes: u64, p: &Progress) -> (Vec<Group>, Option<Distribution>) {
     invalidate_index();
-    let files = walk_files(root, true, &|_, e| e.alloc >= INDEX_MIN_BYTES.min(min_bytes), p);
+    let hist = Histogram::new(min_bytes);
+    let files = walk_files_into(root, true, &|_, e| e.alloc >= INDEX_MIN_BYTES.min(min_bytes), Some(&hist), p);
     if p.cancelled() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let large: Vec<(PathBuf, u64)> =
         files.iter().filter(|c| c.alloc >= min_bytes).map(|c| (c.path.clone(), c.alloc)).collect();
     *index() = Some(FileIndex { root: root.to_path_buf(), at: std::time::Instant::now(), files });
-    volume_user_files(root, large::group_files(large))
+    (volume_user_files(root, large::group_files(large)), Some(hist.summary()))
 }
 
 /// [`duplicates`] over the shared listing when it is fresh (`min_bytes` must be at least [`INDEX_MIN_BYTES`]).
@@ -927,12 +943,25 @@ mod tests {
         write_bytes(&home.join("Downloads/a copy.bin"), &data);
         write_bytes(&home.join("Movies/big.mov"), &vec![3u8; 12_000_000]);
         write_bytes(&home.join("Documents/small.txt"), &[1u8; 1000]);
+        write_bytes(&home.join("Documents/empty.txt"), &[]);
+        // Outside the Files rules, so outside the distribution too.
+        write_bytes(&home.join(".hidden/secret.bin"), &[1u8; 5000]);
+        write_bytes(&home.join("Library/Caches/c.bin"), &[1u8; 5000]);
+        write_bytes(&home.join("Documents/Tool.app/Contents/bin"), &[1u8; 5000]);
         let p = Progress::silent();
         let paths = |g: &[Group]| -> Vec<Vec<PathBuf>> {
             g.iter().map(|g| g.items.iter().map(|i| i.path.clone()).collect()).collect()
         };
-        let large = large_old_indexed(&home, 10_000_000, &p);
+        let (large, dist) = large_old_indexed(&home, 10_000_000, &p);
         assert_eq!(paths(&large), paths(&large_old(&home, 10_000_000, &p)));
+        // The distribution covers every regular file of that walk, not only the large ones.
+        let all = walk_files(&home, true, &|_, _| true, &p);
+        let dist = dist.expect("not cancelled");
+        assert_eq!((dist.files, dist.empty), (5, 1));
+        assert_eq!(dist.files, all.len() as u64);
+        assert_eq!(dist.bytes, all.iter().map(|c| c.alloc).sum::<u64>());
+        assert_eq!(dist.logical_bytes, all.iter().map(|c| c.len).sum::<u64>());
+        assert_eq!(dist.above_files, all.iter().filter(|c| c.alloc >= 10_000_000).count() as u64);
         assert!(index().is_some(), "kept for the next steps");
         assert_eq!(paths(&duplicates_indexed(&home, 100_000, &p)), paths(&duplicates(&home, 100_000, &p)));
         assert_eq!(paths(&similar_images_indexed(&home, &p)), paths(&similar_images(&home, &p)));

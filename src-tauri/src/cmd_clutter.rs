@@ -123,11 +123,20 @@ pub async fn scan_large_at(
     // Decimal megabytes, matching `scan_large`.
     let min_bytes = crate::commands::large_min_bytes(min_mb);
     run_scan(app, &state, "large", move |st, p| {
+        // A failed or stopped analysis must not leave the previous location's distribution on screen.
+        *lock(&st.distribution) = None;
         let root = resolve(st, location)?;
-        let groups = clutter::large_old_indexed(&root, min_bytes, p);
+        let (groups, dist) = clutter::large_old_indexed(&root, min_bytes, p);
+        *lock(&st.distribution) = dist;
         store(st, Task::Other("large_at"), groups, p)
     })
     .await
+}
+
+/// File-size distribution measured by the last `scan_large_at` (Files' Analyze); `None` before one finished.
+#[tauri::command]
+pub fn files_distribution(state: State<'_, Shared>) -> Option<limpa_core::sizestats::Distribution> {
+    lock(&state.distribution).clone()
 }
 
 /// PNG data URL (at most 160 px) of a scanned image, `None` when it can't be decoded or isn't an image.
