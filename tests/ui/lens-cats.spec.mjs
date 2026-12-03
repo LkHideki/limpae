@@ -106,6 +106,21 @@ test.describe('Disk Map: Files categories as a view', () => {
     await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
   });
 
+  test('ignoring an item changes nothing on disk: Back shows no stale notice and does not rescan', async ({ page }) => {
+    const three = { ...DUPS, groups: [{ ...DUPS.groups[0], items: [it(11, 'a.bin'), it(12, 'b.bin'), it(13, 'c.bin')] }] };
+    await openCats(page, handlers({ over: `lens_duplicates: () => (${JSON.stringify(three)}), ignore_item: () => null,` }));
+    await page.locator('.fl-tile[data-cat="dups"]').getByRole('button', { name: en('Revisar') }).click();
+    await expect(page.locator('.fm-row')).toHaveCount(3);
+    await page.locator('.fm-row').nth(1).click({ button: 'right' });
+    await page.getByRole('menuitem', { name: en('Ignorar') }).click();
+    await expect(page.locator('.fm-row')).toHaveCount(2);
+    expect((await calls(page, 'ignore_item')).length).toBe(1);
+    await page.locator('.mgr-back').click();
+    await expect(page.locator('.fl-tiles')).toBeVisible();
+    await expect(page.locator('.lens-stale')).toHaveText('');
+    expect((await calls(page, 'lens_scan')).length).toBe(1);
+  });
+
   test('manager Back (button and Esc) returns to Categorias with focus on the tile', async ({ page }) => {
     await openCats(page);
     const tile = () => page.locator('.fl-tile[data-cat="dups"]').getByRole('button', { name: en('Revisar') });

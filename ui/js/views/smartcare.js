@@ -158,7 +158,6 @@ export function enter(ctx) {
   // "Review": takes you to the module with the result already loaded (store).
   function go(m) {
     if (m.id === 'clean') store.cleanup.phase = store.junk && store.junk.groups.length ? 'review' : 'idle';
-    else if (m.id === 'files') store.files.phase = store.filesFrom && store.filesFrom.groups.length ? 'review' : 'idle';
     else if (m.id === 'trash') store.trashUi.phase = store.trash && countItems(store.trash) ? 'review' : 'idle';
     else if (m.id === 'apps') primeApps();
     // Files is reviewed in the Disk Map now; the hint makes it open the handed-over duplicates.

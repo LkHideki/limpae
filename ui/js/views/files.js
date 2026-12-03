@@ -312,8 +312,9 @@ function reviewer(ctx, env) {
 
   // ---------- Manager ----------
   // Removes ids from all categories (after removing or ignoring); a set of copies with a single item ceases to exist.
-  function prune(okIds) {
-    if (okIds.size) S.removed = true; // the Disk Map tree no longer matches the disk
+  // `changed: false` for an ignore: the disk is untouched, so the Disk Map tree stays valid.
+  function prune(okIds, { changed = true } = {}) {
+    if (changed && okIds.size) S.removed = true; // the Disk Map tree no longer matches the disk
     for (const c of CATS) {
       const r = resOf(c.id);
       if (!r) continue;
@@ -409,7 +410,7 @@ function reviewer(ctx, env) {
     }
 
     // Removes the item from the review (it is already on the ignored list in the backend).
-    function dropItem(it) { prune(new Set([it.id])); refresh(); }
+    function dropItem(it) { prune(new Set([it.id]), { changed: false }); refresh(); }
 
     // ---- rows and sections ----
     // opts.dir: row of one copy (the name is the same in all of them): shows the folder, which is what tells them apart.

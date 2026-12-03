@@ -43,14 +43,13 @@ export default {
   'Outros': { en: 'Other', id: 'Lainnya' },
   'Outros arquivos grandes na sua pasta pessoal.': { en: 'Other large files in your home folder.', id: 'File besar lainnya di folder pribadi Anda.' },
 
-  // clutter.rs — duplicates, similar images, downloads, volumes
+  // clutter.rs — duplicates, similar images, downloads
   'Original sugerido': { en: 'Suggested original', id: 'Asli yang disarankan' },
   'Melhor qualidade': { en: 'Best quality', id: 'Kualitas terbaik' },
   '{n} cópias · {size} cada': { en: '{n} copies · {size} each', id: '{n} salinan · masing-masing {size}' },
   '{n} imagens parecidas': { en: '{n} similar images', id: '{n} gambar serupa' },
   '1 arquivo': { en: '1 file', id: '1 file' },
   '{n} arquivos': { en: '{n} files', id: '{n} file' },
-  'Pasta pessoal': { en: 'Home folder', id: 'Folder rumah' },
 
   // remove.rs — errors and Trash
   'autorização cancelada; o item continua no lugar': { en: 'authorization canceled; the item stays in place', id: 'otorisasi dibatalkan; item tetap di tempatnya' },

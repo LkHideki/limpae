@@ -457,11 +457,11 @@ pub fn build(root: &Path, p: &Progress) -> LensTree {
 
 /// Like [`build`], with the user's large-file size (bytes) as the distribution's threshold.
 pub fn build_measured(root: &Path, p: &Progress, large_bytes: u64) -> LensTree {
-    build_full(root, p, SMALL_FILE_BYTES, large_bytes, Some(HOME_SCOPE))
+    build_full(root, p, SMALL_FILE_BYTES, large_bytes, Some(PLAIN_SCOPE))
 }
 
 pub fn build_with(root: &Path, p: &Progress, small_below: u64) -> LensTree {
-    build_full(root, p, small_below, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000, Some(HOME_SCOPE))
+    build_full(root, p, small_below, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000, Some(PLAIN_SCOPE))
 }
 
 /// Like [`build_measured`], also keeping the candidate files of the Files categories under `scope` (`None`: none).
@@ -470,7 +470,7 @@ pub fn build_scan(root: &Path, p: &Progress, large_bytes: u64, scope: Option<Sco
 }
 
 /// What the plain builders record under: the rules of a folder that is neither home nor volume (no `Downloads`).
-const HOME_SCOPE: Scope = Scope { home: false, volume: false };
+const PLAIN_SCOPE: Scope = Scope { home: false, volume: false };
 
 fn build_full(root: &Path, p: &Progress, small_below: u64, large_bytes: u64, scope: Option<Scope>) -> LensTree {
     let hist = Histogram::new(large_bytes);
