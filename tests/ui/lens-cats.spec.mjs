@@ -209,7 +209,9 @@ test.describe('Disk Map: Files categories as a view', () => {
     expect((await calls(page, 'lens_large'))[0].args.minMb).toBe(100);
   });
 
-  test('keyboard: the segment and the tiles are reachable buttons', async ({ page }) => {
+  test('keyboard: the segment and the tiles are reachable buttons', async ({ page, browserName }) => {
+    // WebKit on macOS only tabs to buttons with Full Keyboard Access on (a system setting CI runners lack); Alt+Tab reaches every control.
+    const TAB = browserName === 'webkit' && process.platform === 'darwin' ? 'Alt+Tab' : 'Tab';
     await scanMap(page);
     await catsBtn(page).focus();
     await page.keyboard.press('Enter');
@@ -218,7 +220,7 @@ test.describe('Disk Map: Files categories as a view', () => {
     expect(await page.locator('.fl-tile button').first().evaluate((e) => e.tagName)).toBe('BUTTON');
     const tile = page.locator('.fl-tile[data-cat="dups"]').getByRole('button', { name: en('Revisar') });
     let reached = false;
-    for (let i = 0; i < 12 && !reached; i++) { await page.keyboard.press('Tab'); reached = await tile.evaluate((e) => e === document.activeElement); }
+    for (let i = 0; i < 12 && !reached; i++) { await page.keyboard.press(TAB); reached = await tile.evaluate((e) => e === document.activeElement); }
     expect(reached).toBe(true);
     await page.keyboard.press('Enter');
     await expect(page.locator('.fm')).toBeVisible();
