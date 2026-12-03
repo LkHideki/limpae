@@ -32,7 +32,6 @@ export default {
   'Não foi possível abrir a Visualização Rápida.': { en: 'Couldn’t open Quick Look.', id: 'Tidak dapat membuka Quick Look.' },
 
   // locations (cmd_clutter.rs)
-  'Local desconhecido. Atualize a lista de locais.': { en: 'Unknown location. Refresh the list of locations.', id: 'Lokasi tidak dikenal. Muat ulang daftar lokasi.' },
   'O local escolhido não está mais disponível.': { en: 'The chosen location is no longer available.', id: 'Lokasi yang dipilih sudah tidak tersedia.' },
 
   // Disk Map (cmd_lens.rs)

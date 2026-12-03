@@ -1,12 +1,16 @@
-//! Files: duplicates, similar images, downloads by source app, locations.
+//! Files categories: duplicates, similar images, downloads by source app, large and old.
+//!
+//! The categories are worked out from the candidate records the Disk Map walk keeps (`lens::build_scan`); nothing
+//! here walks a location chosen by the UI. The only walker left is [`duplicates`], Sweep's own Downloads scan.
 //!
 //! Safety model (same as `large.rs`): scanners only read. Every produced [`Item`] is a regular file that is
 //! `MoveToTrash`, never pre-selected, found without following symlinks, without crossing devices and without
-//! entering hidden entries, package bundles or `~/Library`. On an external volume the volume's reserved
-//! top-level folders and Time Machine disks are skipped, so every item also passes `Guard::check`.
+//! entering hidden entries, package bundles or the scanned root's top-level `Library`, relative to the scanned
+//! root (the walk applies the rules, the records carry only what passed). On an external volume the volume's
+//! reserved top-level folders and Time Machine disks are skipped, so every item also passes `Guard::check`. A
+//! file is offered only when its (device, inode) still matches the scan, and hashing refuses any other inode.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -15,7 +19,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 
-use crate::disk::disk_info;
 use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::large;
 use crate::lens::{CANDIDATE_MIN_BYTES, LensTree};
@@ -438,14 +441,9 @@ fn cluster(hashes: &[u64]) -> Vec<Vec<usize>> {
     out
 }
 
-/// Groups of visually similar (but not byte-identical) images under `root`, one [`Group`] per cluster (`sim-<n>`).
-/// The first item is the suggested keeper (most pixels, then newest), noted "Melhor qualidade". Runs ImageIO, so
-/// call it off the main thread.
-pub fn similar_images(root: &Path, p: &Progress) -> Vec<Group> {
-    let is_image = |path: &Path, e: &Ent| e.alloc > IMAGE_MIN_BYTES && is_image_path(path);
-    similar_in(walk_files(root, true, &is_image, p), p)
-}
-
+/// Groups of visually similar (but not byte-identical) images among `cands`, one [`Group`] per cluster
+/// (`sim-<n>`). The first item is the suggested keeper (most pixels, then newest), noted "Melhor qualidade". Runs
+/// ImageIO, so call it off the main thread.
 fn similar_in(cands: Vec<Cand>, p: &Progress) -> Vec<Group> {
     let mut cands = dedup_inodes(cands);
     if p.cancelled() {
@@ -725,17 +723,6 @@ fn quarantine_app(path: &Path) -> Option<String> {
 }
 
 /// Files under `~/Downloads`, one [`Group`] per source app (`dl-<n>`, by total size; unknown source → "Outros").
-pub fn downloads(home: &Path, p: &Progress) -> Vec<Group> {
-    let dir = home.join("Downloads");
-    // A symlinked Downloads folder would point the walk (and removal) somewhere else.
-    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-        return Vec::new();
-    }
-    let files = walk_files(&dir, false, &|_, e| e.alloc > 0, p);
-    downloads_from(files, p)
-}
-
-/// The [`downloads`] groups of the files found under `~/Downloads`.
 fn downloads_from(files: Vec<Cand>, p: &Progress) -> Vec<Group> {
     if p.cancelled() {
         return Vec::new();
@@ -765,49 +752,6 @@ fn downloads_from(files: Vec<Cand>, p: &Progress) -> Vec<Group> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Locations and Large and old
-// ---------------------------------------------------------------------------------------------------------------
-
-/// (name, root, free bytes, total bytes) of the places that can be scanned: the home folder, then every mounted
-/// volume under `/Volumes` except the boot disk's alias and Time Machine disks.
-pub fn volumes() -> Vec<(String, PathBuf, u64, u64)> {
-    let Some(home) = crate::guard::account_home() else { return Vec::new() };
-    volumes_in(&home, Path::new("/Volumes"))
-}
-
-pub fn volumes_in(home: &Path, volumes_dir: &Path) -> Vec<(String, PathBuf, u64, u64)> {
-    let mut out = Vec::new();
-    if let Ok(d) = disk_info(home) {
-        out.push(("Pasta pessoal".to_owned(), home.to_path_buf(), d.free, d.total));
-    }
-    let boot_dev = fs::metadata("/").map(|m| m.dev()).ok();
-    let Ok(rd) = fs::read_dir(volumes_dir) else { return out };
-    let mut vols: Vec<(OsString, PathBuf)> = rd.filter_map(Result::ok).map(|e| (e.file_name(), e.path())).collect();
-    vols.sort();
-    for (name, path) in vols {
-        // The boot volume shows up as a symlink to "/".
-        let Ok(real) = fs::canonicalize(&path) else { continue };
-        let Ok(md) = fs::metadata(&real) else { continue };
-        if real == Path::new("/") || !md.is_dir() || Some(md.dev()) == boot_dev || is_backup_volume(&real) {
-            continue;
-        }
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        if let Ok(d) = disk_info(&real) {
-            out.push((name.to_string_lossy().into_owned(), path, d.free, d.total));
-        }
-    }
-    out
-}
-
-/// Large and old for any location: `large::scan_large`, minus the reserved top-level folders of an external volume
-/// (the guard would refuse them).
-pub fn large_old(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
-    volume_user_files(root, large::scan_large(root, min_bytes, p))
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Categories from the Disk Map tree
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -816,7 +760,7 @@ fn tree_ready(tree: &LensTree) -> bool {
     tree.has_categories() && fs::metadata(tree.root_path()).is_ok_and(|m| m.is_dir())
 }
 
-/// [`large_old`] from the files the Disk Map walk kept. The walk keeps files from [`CANDIDATE_MIN_BYTES`] up, so
+/// Large and old: user files of at least `min_bytes`, grouped by kind, from the files the Disk Map walk kept. The walk keeps files from [`CANDIDATE_MIN_BYTES`] up, so
 /// `min_bytes` is never taken below it.
 pub fn large_old_in_tree(tree: &LensTree, min_bytes: u64, p: &Progress) -> Vec<Group> {
     if !tree_ready(tree) {
@@ -830,7 +774,8 @@ pub fn large_old_in_tree(tree: &LensTree, min_bytes: u64, p: &Progress) -> Vec<G
     volume_user_files(tree.root_path(), large::group_items(items))
 }
 
-/// [`duplicates`] from the files the Disk Map walk kept. Hashing reads the files; nothing is walked.
+/// Sets of byte-identical files of at least `min_bytes` allocated, from the files the Disk Map walk kept; same
+/// groups and order as [`duplicates`]. Hashing reads the files; nothing is walked.
 pub fn duplicates_in_tree(tree: &LensTree, min_bytes: u64, p: &Progress) -> Vec<Group> {
     if !tree_ready(tree) {
         return Vec::new();
@@ -839,7 +784,7 @@ pub fn duplicates_in_tree(tree: &LensTree, min_bytes: u64, p: &Progress) -> Vec<
     duplicates_in(tree.candidates(|f| f.alloc >= min), p)
 }
 
-/// [`similar_images`] from the files the Disk Map walk kept.
+/// Visually similar images, from the files the Disk Map walk kept.
 pub fn similar_images_in_tree(tree: &LensTree, p: &Progress) -> Vec<Group> {
     if !tree_ready(tree) {
         return Vec::new();
@@ -848,87 +793,12 @@ pub fn similar_images_in_tree(tree: &LensTree, p: &Progress) -> Vec<Group> {
     similar_in(tree.candidates(|f| f.alloc > IMAGE_MIN_BYTES && is_image_path(Path::new(&*f.name))), p)
 }
 
-/// [`downloads`] from the files the Disk Map walk kept in `~/Downloads` (home scope only).
+/// `~/Downloads` by source app, from the files the Disk Map walk kept there (home scope only).
 pub fn downloads_in_tree(tree: &LensTree, p: &Progress) -> Vec<Group> {
     if !tree_ready(tree) {
         return Vec::new();
     }
     downloads_from(tree.candidates(|f| f.downloads && f.alloc > 0), p)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// One walk for Files' Analyze
-// ---------------------------------------------------------------------------------------------------------------
-
-/// Files' Analyze runs Large and old, Duplicates and Similar images back to back over the same location, and each
-/// walked it again with the same rules. Large and old (always the first step) walks once and keeps every regular
-/// file of at least this size; the next two steps filter that list when it is recent and for the same root.
-const INDEX_MIN_BYTES: u64 = 100_000;
-const INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(120);
-
-struct FileIndex {
-    root: PathBuf,
-    at: std::time::Instant,
-    files: Vec<Cand>,
-}
-
-static INDEX: std::sync::Mutex<Option<FileIndex>> = std::sync::Mutex::new(None);
-
-fn index() -> std::sync::MutexGuard<'static, Option<FileIndex>> {
-    INDEX.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Forgets the shared listing (after a removal it no longer describes the disk).
-pub fn invalidate_index() {
-    *index() = None;
-}
-
-/// Files of the last [`large_old_indexed`] walk of `root` passing `keep`, or a fresh walk when there is none, it is
-/// older than [`INDEX_TTL`], or it was for another location. `release` drops the listing afterwards.
-fn indexed(root: &Path, keep: &(dyn Fn(&Cand) -> bool + Sync), release: bool, p: &Progress) -> Vec<Cand> {
-    let mut slot = index();
-    let fresh = slot.as_ref().is_some_and(|i| i.root == root && i.at.elapsed() < INDEX_TTL);
-    let out = if fresh {
-        slot.as_ref().map(|i| i.files.iter().filter(|c| keep(c)).cloned().collect()).unwrap_or_default()
-    } else {
-        drop(slot.take());
-        drop(slot);
-        let all = walk_files(root, true, &|_, e| e.alloc >= INDEX_MIN_BYTES, p);
-        slot = index();
-        all.into_iter().filter(|c| keep(c)).collect()
-    };
-    if release {
-        *slot = None;
-    }
-    out
-}
-
-/// [`large_old`] that also keeps its walk for the [`duplicates_indexed`] and [`similar_images_indexed`] steps.
-pub fn large_old_indexed(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
-    invalidate_index();
-    let files = walk_files(root, true, &|_, e| e.alloc >= INDEX_MIN_BYTES.min(min_bytes), p);
-    if p.cancelled() {
-        return Vec::new();
-    }
-    let large: Vec<(PathBuf, u64)> =
-        files.iter().filter(|c| c.alloc >= min_bytes).map(|c| (c.path.clone(), c.alloc)).collect();
-    *index() = Some(FileIndex { root: root.to_path_buf(), at: std::time::Instant::now(), files });
-    volume_user_files(root, large::group_files(large))
-}
-
-/// [`duplicates`] over the shared listing when it is fresh (`min_bytes` must be at least [`INDEX_MIN_BYTES`]).
-pub fn duplicates_indexed(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
-    if min_bytes < INDEX_MIN_BYTES {
-        return duplicates(root, min_bytes, p);
-    }
-    let cands = indexed(root, &|c| c.alloc >= min_bytes, false, p);
-    duplicates_in(cands, p)
-}
-
-/// [`similar_images`] over the shared listing when it is fresh; the last step, so the listing is released.
-pub fn similar_images_indexed(root: &Path, p: &Progress) -> Vec<Group> {
-    let cands = indexed(root, &|c| c.alloc > IMAGE_MIN_BYTES && is_image_path(&c.path), true, p);
-    similar_in(cands, p)
 }
 
 /// On an external volume, only items outside its reserved top-level folders; none on a backup disk.
@@ -998,29 +868,6 @@ mod tests {
 
     // ---- duplicates ----
 
-    /// Files' Analyze shares one walk; the three steps must find exactly what their own walks find.
-    #[test]
-    fn indexed_steps_match_their_own_walks() {
-        let (_t, home) = fake_home();
-        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        write_bytes(&home.join("Documents/a.bin"), &data);
-        write_bytes(&home.join("Downloads/a copy.bin"), &data);
-        write_bytes(&home.join("Movies/big.mov"), &vec![3u8; 12_000_000]);
-        write_bytes(&home.join("Documents/small.txt"), &[1u8; 1000]);
-        let p = Progress::silent();
-        let paths = |g: &[Group]| -> Vec<Vec<PathBuf>> {
-            g.iter().map(|g| g.items.iter().map(|i| i.path.clone()).collect()).collect()
-        };
-        let large = large_old_indexed(&home, 10_000_000, &p);
-        assert_eq!(paths(&large), paths(&large_old(&home, 10_000_000, &p)));
-        assert!(index().is_some(), "kept for the next steps");
-        assert_eq!(paths(&duplicates_indexed(&home, 100_000, &p)), paths(&duplicates(&home, 100_000, &p)));
-        assert_eq!(paths(&similar_images_indexed(&home, &p)), paths(&similar_images(&home, &p)));
-        assert!(index().is_none(), "released after the last step");
-        // Without a recent listing each step walks on its own.
-        assert_eq!(paths(&duplicates_indexed(&home, 100_000, &p)), paths(&duplicates(&home, 100_000, &p)));
-    }
-
     // ---- categories from the Disk Map tree ----
 
     fn home_tree(home: &Path) -> LensTree {
@@ -1049,31 +896,65 @@ mod tests {
         write_bytes(&home.join("Documents/small.txt"), &[1u8; 1000]);
         write_bytes(&home.join("Library/huge.mov"), &vec![6u8; 12_000_000]);
         write_bytes(&home.join(".hidden/huge.mov"), &vec![8u8; 12_000_000]);
+        // Distinct modification times: the suggested original of a set is the oldest.
+        set_mtime(&home.join("Other/a3.bin"), 1_000_000);
+        set_mtime(&home.join("Documents/a.bin"), 2_000_000);
+        set_mtime(&home.join("Downloads/a copy.bin"), 3_000_000);
     }
 
     #[test]
-    fn tree_categories_match_the_walking_ones() {
+    fn tree_large_and_duplicates_follow_the_walk_rules() {
         let (_t, home) = fake_home();
         tree_fixture(&home);
         let tree = home_tree(&home);
         let p = Progress::silent();
+        let h = |rel: &str| home.join(rel);
+        // Hidden entries, the top-level Library and packages are out; a nested Library is in.
         let large = large_old_in_tree(&tree, 10_000_000, &p);
-        assert_eq!(id_paths(&large), id_paths(&large_old(&home, 10_000_000, &p)));
-        assert_eq!(large.iter().map(|g| g.items.len()).sum::<usize>(), 3);
+        assert_eq!(
+            id_paths(&large),
+            [
+                ("video".to_owned(), vec![h("Movies/big.mov"), h("Movies/big2.mov")]),
+                ("archive".to_owned(), vec![h("Documents/pack.zip")]),
+            ]
+        );
         assert_guard_ok(&home, &large);
+        // Hard links are one file ("a link.bin" sorts before "a.bin" and stands for the inode); the oldest copy is
+        // the suggested original, the others follow by modification time.
         let dups = duplicates_in_tree(&tree, 100_000, &p);
-        let walked = duplicates(&home, 100_000, &p);
-        assert_eq!(id_paths(&dups), id_paths(&walked));
-        assert!(!dups.is_empty());
+        assert_eq!(
+            id_paths(&dups),
+            [(
+                "dup-1".to_owned(),
+                vec![h("Other/a3.bin"), h("Documents/a link.bin"), h("Downloads/a copy.bin"), h("Sub/Library/a7.bin")]
+            )]
+        );
         assert_guard_ok(&home, &dups);
-        assert!(dups.iter().all(|g| g.items.iter().filter(|i| i.note.is_some()).count() == 1));
+        assert_eq!(dups[0].items.iter().filter(|i| i.note.is_some()).count(), 1);
+        assert_eq!(dups[0].items[0].note.as_deref(), Some("Original sugerido"));
         // Below the walk's floor the answer is the floor's, never a partial one.
         assert_eq!(id_paths(&duplicates_in_tree(&tree, 1, &p)), id_paths(&dups));
     }
 
+    /// Sweep's own scan and the Disk Map's agree on a folder both can see.
+    #[test]
+    fn tree_duplicates_match_sweeps_downloads_scan() {
+        let (_t, home) = fake_home();
+        tree_fixture(&home);
+        let p = Progress::silent();
+        let walked = duplicates(&home.join("Downloads"), 100_000, &p);
+        assert!(walked.is_empty(), "one copy inside Downloads is not a set");
+        write_bytes(&home.join("Downloads/second.bin"), &pattern(7, 300_000));
+        let walked = duplicates(&home.join("Downloads"), 100_000, &p);
+        assert_eq!(walked.len(), 1);
+        let inside: Vec<PathBuf> = walked[0].items.iter().map(|i| i.path.clone()).collect();
+        let dups = duplicates_in_tree(&home_tree(&home), 100_000, &p);
+        assert!(inside.iter().all(|f| dups[0].items.iter().any(|i| &i.path == f)), "{inside:?}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn tree_similar_images_match_the_walking_ones() {
+    fn tree_similar_images_skip_hidden_library_and_copies() {
         let (_t, home) = fake_home();
         write_bmp(&home.join("Pictures/a_big.bmp"), 640, 480, scene_a);
         write_bmp(&home.join("Pictures/a_small.bmp"), 480, 360, scene_a);
@@ -1085,7 +966,10 @@ mod tests {
         let tree = home_tree(&home);
         let p = Progress::silent();
         let sim = similar_images_in_tree(&tree, &p);
-        assert_eq!(id_paths(&sim), id_paths(&similar_images(&home, &p)));
+        assert_eq!(
+            id_paths(&sim),
+            [("sim-1".to_owned(), vec![home.join("Pictures/a_big.bmp"), home.join("Pictures/a_small.bmp")])]
+        );
         assert_eq!(sim.len(), 1);
         assert_eq!(sim[0].items[0].name, "a_big.bmp");
         assert_guard_ok(&home, &sim);
@@ -1093,7 +977,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn tree_downloads_match_the_walking_ones() {
+    fn tree_downloads_group_by_source_app() {
         let (_t, home) = fake_home();
         let d = home.join("Downloads");
         write_bytes(&d.join("a.zip"), &pattern(1, 50_000));
@@ -1111,8 +995,19 @@ mod tests {
         let tree = home_tree(&home);
         let p = Progress::silent();
         let groups = downloads_in_tree(&tree, &p);
-        assert_eq!(id_paths(&groups), id_paths(&downloads(&home, &p)));
+        let h = |rel: &str| d.join(rel);
+        assert_eq!(
+            id_paths(&groups),
+            [
+                ("dl-1".to_owned(), vec![h("big.bin"), h("Library/l.bin"), h("d.txt")]),
+                ("dl-2".to_owned(), vec![h("sub/b.dmg"), h("a.zip")]),
+                ("dl-3".to_owned(), vec![h("c.pdf")]),
+            ]
+        );
         assert_eq!(groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Outros", "Google Chrome", "Slack"]);
+        assert_eq!(groups[1].description, "2 arquivos");
+        assert_eq!(groups[2].description, "1 arquivo");
+        assert!(groups.iter().flat_map(|g| &g.items).all(|i| i.note.is_none()));
         assert_guard_ok(&home, &groups);
         // No Downloads, a symlinked one, or a root without categories: nothing.
         let (_t2, home2) = fake_home();
@@ -1291,8 +1186,6 @@ mod tests {
         assert!(calls.load(Ordering::Relaxed) >= 3);
         let cancelled = Progress::new(Arc::new(AtomicBool::new(true)), |_, _| {});
         assert!(duplicates(&home, 100_000, &cancelled).is_empty());
-        assert!(similar_images(&home, &cancelled).is_empty());
-        assert!(downloads(&home, &cancelled).is_empty());
     }
 
     // ---- hashing helpers ----
@@ -1382,7 +1275,7 @@ mod tests {
         fs::copy(home.join("Pictures/a_big.bmp"), home.join("Pictures/a_big_copy.bmp")).unwrap();
         // Tiny image below the size floor.
         write_bmp(&home.join("Pictures/tiny.bmp"), 40, 30, scene_a);
-        let groups = similar_images(&home, &Progress::silent());
+        let groups = similar_images_in_tree(&home_tree(&home), &Progress::silent());
         assert_guard_ok(&home, &groups);
         assert_eq!(groups.len(), 1, "{:?}", groups.iter().map(names).collect::<Vec<_>>());
         let g = &groups[0];
@@ -1453,66 +1346,14 @@ mod tests {
         assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn downloads_group_by_source_app() {
-        let (_t, home) = fake_home();
-        let d = home.join("Downloads");
-        write_bytes(&d.join("a.zip"), &pattern(1, 50_000));
-        write_bytes(&d.join("sub/b.dmg"), &pattern(2, 90_000));
-        write_bytes(&d.join("c.pdf"), &pattern(3, 20_000));
-        write_bytes(&d.join("d.txt"), &pattern(4, 10_000));
-        write_bytes(&d.join(".hidden"), &pattern(5, 10_000));
-        write_bytes(&d.join("Foo.app/x"), &pattern(5, 10_000));
-        write_bytes(&home.join("Documents/outside.zip"), &pattern(6, 10_000));
-        set_quarantine(&d.join("a.zip"), "0083;5f3e1a2b;Google Chrome;ABC");
-        set_quarantine(&d.join("sub/b.dmg"), "0083;5f3e1a2b;Google Chrome;DEF");
-        set_quarantine(&d.join("c.pdf"), "0081;5f3e1a2b;Slack;GHI");
-        let groups = downloads(&home, &Progress::silent());
-        assert_guard_ok(&home, &groups);
-        let titles: Vec<_> = groups.iter().map(|g| g.title.as_str()).collect();
-        assert_eq!(titles, ["Google Chrome", "Slack", "Outros"]);
-        assert_eq!(names(&groups[0]), ["b.dmg", "a.zip"]);
-        assert_eq!(groups[0].description, "2 arquivos");
-        assert_eq!(groups[1].description, "1 arquivo");
-        assert_eq!(names(&groups[2]), ["d.txt"]);
-        assert!(groups.iter().flat_map(|g| &g.items).all(|i| i.note.is_none()));
-        // Symlinked Downloads is refused.
-        let (_t2, home2) = fake_home();
-        std::os::unix::fs::symlink(&d, home2.join("Downloads")).unwrap();
-        assert!(downloads(&home2, &Progress::silent()).is_empty());
-        // Missing Downloads is fine.
-        let (_t3, home3) = fake_home();
-        assert!(downloads(&home3, &Progress::silent()).is_empty());
-    }
-
-    // ---- locations and large & old ----
-
-    #[test]
-    fn volumes_start_with_home_and_skip_boot_alias() {
-        let (_t, home) = fake_home();
-        let vols = volumes_in(&home, Path::new("/Volumes"));
-        assert_eq!(vols[0].0, "Pasta pessoal");
-        assert_eq!(vols[0].1, home);
-        assert!(vols[0].3 > 0 && vols[0].2 <= vols[0].3);
-        for (name, root, free, total) in &vols[1..] {
-            assert_ne!(fs::canonicalize(root).unwrap(), Path::new("/"), "{name}");
-            assert!(free <= total);
-        }
-        // A directory on the same device as "/" (here a temp dir) is not a separate volume.
-        let (_t2, fake_volumes) = fake_home();
-        fs::create_dir(fake_volumes.join("Disk")).unwrap();
-        let dev_root = fs::metadata("/").unwrap().dev();
-        let listed = volumes_in(&home, &fake_volumes);
-        let same_dev = fs::metadata(fake_volumes.join("Disk")).unwrap().dev() == dev_root;
-        assert_eq!(listed.len(), if same_dev { 1 } else { 2 });
-    }
+    // ---- large & old ----
 
     #[test]
     fn large_old_items_carry_access_time() {
         let (_t, home) = fake_home();
         write_bytes(&home.join("Movies/a.mov"), &pattern(1, 300_000));
-        let groups = large_old(&home, 100_000, &Progress::silent());
+        let p = Progress::silent();
+        let groups = large_old_in_tree(&home_tree(&home), 100_000, &p);
         assert_guard_ok(&home, &groups);
         let item = &groups[0].items[0];
         assert!(item.accessed.is_some_and(|t| t > 1_500_000_000));
@@ -1533,14 +1374,15 @@ mod tests {
     fn real_home_timing() {
         let home = std::env::home_dir().unwrap();
         let t = std::time::Instant::now();
-        let walked = walk_files(&home, true, &|_, e| e.alloc >= 100_000, &Progress::silent());
-        println!("walk only: {:?}, {} candidates", t.elapsed(), walked.len());
+        let tree = home_tree(&home);
+        println!("walk with candidates: {:?}, {} candidates", t.elapsed(), tree.candidate_count());
+        let p = Progress::silent();
         let t = std::time::Instant::now();
-        let dups = duplicates(&home, 100_000, &Progress::silent());
+        let dups = duplicates_in_tree(&tree, DUP_MIN_BYTES, &p);
         let waste: u64 = dups.iter().map(|g| g.items[1..].iter().map(|i| i.size).sum::<u64>()).sum();
         println!("duplicates: {:?}, {} sets, {} reclaimable", t.elapsed(), dups.len(), fmt_size(waste));
         let t = std::time::Instant::now();
-        let sim = similar_images(&home, &Progress::silent());
+        let sim = similar_images_in_tree(&tree, &p);
         println!(
             "similar_images: {:?}, {} clusters, {} files",
             t.elapsed(),
@@ -1548,7 +1390,7 @@ mod tests {
             sim.iter().map(|g| g.items.len()).sum::<usize>()
         );
         let t = std::time::Instant::now();
-        let dl = downloads(&home, &Progress::silent());
+        let dl = downloads_in_tree(&tree, &p);
         println!(
             "downloads: {:?}, {:?}",
             t.elapsed(),

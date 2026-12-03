@@ -25,11 +25,9 @@ fn scan(home: &std::path::Path, p: &Progress) -> limpa_core::lens::LensTree {
 fn main() {
     let home = std::env::home_dir().expect("home");
     let which: Vec<String> = std::env::args().skip(1).collect();
-    // `files` is Files' Analyze on the home folder (Large and old, Duplicates, Similar images), sharing one walk;
-    // `files-separate` runs the same three steps with a walk each.
     // `lens` is the Disk Map walk with the Files candidates recorded (home scope); `map` is that walk plus the four
     // categories worked out from the stored tree, with no second walk.
-    let all = ["junk", "large", "lens", "dups", "files", "files-separate", "map"];
+    let all = ["junk", "large", "lens", "dups", "map"];
     let run: Vec<&str> = if which.is_empty() {
         all.to_vec()
     } else {
@@ -77,21 +75,6 @@ fn main() {
             }
             "dups" => {
                 let g = limpa_core::clutter::duplicates(&home, 1 << 20, &p);
-                (g.iter().map(|g| g.items.len()).sum(), g.iter().flat_map(|g| &g.items).map(|i| i.size).sum())
-            }
-            "files" | "files-separate" => {
-                use limpa_core::clutter;
-                let g = if name == "files" {
-                    let mut g = clutter::large_old_indexed(&home, 50_000_000, &p);
-                    g.extend(clutter::duplicates_indexed(&home, 100_000, &p));
-                    g.extend(clutter::similar_images_indexed(&home, &p));
-                    g
-                } else {
-                    let mut g = clutter::large_old(&home, 50_000_000, &p);
-                    g.extend(clutter::duplicates(&home, 100_000, &p));
-                    g.extend(clutter::similar_images(&home, &p));
-                    g
-                };
                 (g.iter().map(|g| g.items.len()).sum(), g.iter().flat_map(|g| &g.items).map(|i| i.size).sum())
             }
             _ => unreachable!(),
