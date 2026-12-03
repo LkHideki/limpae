@@ -154,6 +154,9 @@
 
 /* Inside the Disk Map page (.cats-host): the overview fills the host; progress and status are centred. */
 .cats-host .fl-results, .cats-host .fl-run { flex: 1; min-height: 0; width: 100%; padding: 4px 4px 12px; }
+/* Under the view toggle and the size row there is less height: tiles grow to their content and the host scrolls, never clipping a tile's text or its Review button. */
+.cats-host .fl-tiles, .cats-host .fl-tiles[data-n="5"] { flex: none; max-height: none; grid-template-rows: repeat(2, minmax(150px, auto)); }
+.cats-host .fl-tiles[data-n="5"] { grid-template-rows: repeat(2, minmax(150px, auto)) minmax(96px, auto); }
 .fl-res-body { display: contents; }
 .fl-size-bar { height: auto; flex: none; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 6px 14px; text-align: left; }
 .fl-size-bar .fl-lab { margin-top: 8px; }
