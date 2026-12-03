@@ -998,7 +998,7 @@ mod tests {
             .collect();
         assert!(walked.contains(&root.join("a/big.bin")) && walked.contains(&root.join("a/link.bin")));
 
-        // A plain folder: exactly what the Files walk finds, nothing flagged as downloads.
+        // A plain folder: exactly what the old standalone Files walk found, nothing flagged as downloads.
         let plain = build_scan(&root, &p, 1, Some(Scope { home: false, volume: false }));
         assert_eq!(cand_paths(&plain), walked);
         assert!(plain.files.iter().all(|f| !f.downloads));

@@ -36,10 +36,9 @@ No antivirus and no telemetry. Limpae makes no network requests of its own; ever
 ## Highlights
 
 - **Sweep.** One scan across six modules, one pre-selected review, one button. Only safe junk is pre-selected; your own files never are.
-- **Disk Map.** What is using your disk, from one scan, in three views: a sunburst ring, a bubble map, and the file-size distribution (files and space per size range, how concentrated the space is, median and percentiles). Finder-style navigation, Quick Look and reveal-in-Finder.
+- **Disk Map.** What is using your disk, from one scan, in four views: a sunburst ring, a bubble map, the file-size distribution (files and space per size range, how concentrated the space is, median and percentiles) and Categories: large and old files (from any size you choose, 10 MB to 100 GB), exact duplicates, similar images (best copy pre-marked), a per-app view of Downloads and iCloud downloads. Finder-style navigation, Quick Look and reveal-in-Finder.
 - **Junk.** User caches and logs, Xcode and package-manager caches, AI tool leftovers, broken preferences and login items, iOS backups, Mail attachments, and Trash bins on external volumes.
 - **App manager.** Uninstall apps together with the leftovers in `~/Library`, find orphaned leftovers, installers, unused apps and available updates.
-- **Files.** Large and old files (from any size you choose, 10 MB to 100 GB), exact duplicates, similar images (best copy pre-marked), and a per-app view of Downloads.
 - **Security, without an antivirus.** Security posture checks (Gatekeeper, SIP, FileVault, firewall, XProtect age, updates), app permissions you can review and revoke, and privacy traces.
 - **Speed.** Background agents and login items with code-signature checks, a live system monitor and Time Machine snapshot thinning.
 - **Menu bar extra.** Health, free space, memory pressure and Trash size at a glance, as a native menu that costs nothing while closed.
@@ -50,14 +49,13 @@ No antivirus and no telemetry. Limpae makes no network requests of its own; ever
 
 | Module | What it does |
 | --- | --- |
-| **Sweep** | Scans Junk, Trash, Security, Speed, Apps and Files in one pass and removes the pre-selected junk. |
+| **Sweep** | Scans Junk, Trash, Security, Speed, Apps and duplicate files in Downloads in one pass and removes the pre-selected junk. |
 | **Junk** | System and app junk, grouped and sized, with per-item review. |
 | **Trash** | Shows what is in every Trash (including external volumes) and empties it with confirmation. |
 | **Security** | Security posture, app permissions (TCC) and privacy traces. Read-only checks; fixes open the right Settings pane. |
 | **Speed** | Background agents, login items, live monitor, snapshots. |
 | **Apps** | Uninstaller, updater, leftovers, installers, vendor view. |
-| **Files** | Large and old files (your own size threshold), duplicates, similar images, Downloads, iCloud downloads ("Remove from Mac" evicts the local copy; nothing is deleted from iCloud). |
-| **Disk Map** | Visual map of what uses your disk: sunburst, bubbles and size distribution from one scan. |
+| **Disk Map** | One scan, four views: sunburst, bubbles, size distribution and Categories (large and old files with your own size threshold, duplicates, similar images, Downloads, iCloud downloads; "Remove from Mac" evicts the local copy and nothing is deleted from iCloud). |
 | **Toolbox** | Every tool in one place, with favorites and a screen cleaning mode. |
 | **Health** | Mac health score with recommendations. |
 
