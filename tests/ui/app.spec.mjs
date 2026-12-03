@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { DICT } from '../../ui/js/i18n/dict/index.js';
-import { boot, calls } from './mock.mjs';
+import { boot, calls, catsMock, openCats, scanCats } from './mock.mjs';
 
 // English text of a Portuguese key (the UI's source language), with {params} filled in.
 const en = (key, p = {}) => (DICT[key]?.en ?? key).replace(/\{(\w+)\}/g, (m, k) => (k in p ? String(p[k]) : m));
@@ -783,6 +783,83 @@ test.describe('gauntlet round 2', () => {
     await expect(page.locator('body')).toHaveAttribute('data-mod', 'smart');
   });
 
+  // Files was merged into the Disk Map: one sidebar entry, and every way that used to reach Files lands on the
+  // Disk Map's Categories view.
+  const lensItem = (page) => page.locator('#nav .nav-item[data-id="lens"]');
+  const onCats = async (page) => {
+    await expect(lensItem(page)).toHaveAttribute('aria-current', 'page');
+    await expect(page.locator('body')).toHaveAttribute('data-mod', 'lens');
+  };
+
+  test('the sidebar has one Disk Map entry and no separate Files entry', async ({ page }) => {
+    await boot(page);
+    await expect(nav(page, 'Mapa do Disco')).toHaveCount(1);
+    await expect(nav(page, 'Arquivos')).toHaveCount(0);
+    await expect(page.locator('#nav .nav-item[data-id="files"]')).toHaveCount(0);
+  });
+
+  test('an old #nav=files link lands on the Disk Map and opens its Categories view after the scan', async ({ page }) => {
+    await boot(page, catsMock(), { hash: '#nav=files' });
+    await onCats(page);
+    expect(new URL(page.url()).hash).toBe('');
+    await page.locator('#dock .go').click();
+    await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
+    await expect(page.getByRole('button', { name: en('Categorias'), exact: true })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('a module requested by the backend while booting (ui_ready) as files lands on the Disk Map', async ({ page }) => {
+    await boot(page, catsMock("ui_ready: () => 'files'"));
+    await onCats(page);
+  });
+
+  test('a shell navigate event for files lands on the Disk Map', async ({ page }) => {
+    await boot(page, catsMock());
+    await expect(page.locator('body')).toHaveAttribute('data-mod', 'smart');
+    await page.evaluate(() => window.__ev.navigate({ payload: 'files' }));
+    await onCats(page);
+  });
+
+  test('Sweep: Review on the Files tile opens the handed-over duplicates with nothing checked, and Back returns to Sweep', async ({ page }) => {
+    const it = (id, name) => `{ id: ${id}, name: '${name}', path: '/Users/u/Downloads/${name}', size: 100000, selected: false, note: null, modified: 1, trash: false, accessed: null }`;
+    const sc = `get_settings: () => ({ ignored: [], smartCare: { junk: false, trash: false, protection: false, performance: false, apps: false }, menuBar: false, sounds: false, permanentDelete: false, lastSmartCare: null, language: 'en' })`;
+    await boot(page, catsMock(`${sc}, scan_download_dups: () => ({ total: 200000, needsFda: false, groups: [{ id: 'g', title: 'Arquivo', description: '', total: 200000, items: [${it(11, 'a.bin')}, ${it(12, 'b.bin')}] }] })`));
+    await page.locator('#dock .go').click();
+    await page.getByRole('button', { name: en('Revisar {name}', { name: en('Arquivos') }) }).click({ timeout: 8000 });
+    await onCats(page);
+    await expect(page.locator('.fm-set-head')).toHaveCount(1);
+    await expect(page.locator('.fm-cat[aria-current="true"]')).toContainText(en('Duplicados'));
+    await expect(page.locator('.rv-sel')).toContainText(en('Nenhum item selecionado'));
+    expect(await calls(page, 'lens_scan')).toHaveLength(0); // the handover needs no scan
+    await page.getByRole('button', { name: en('Voltar'), exact: true }).first().click();
+    await expect(page.locator('body')).toHaveAttribute('data-mod', 'smart');
+  });
+
+  test('Tools: the Duplicates tile opens the Disk Map; after the scan it shows Categories and review opens on Duplicates', async ({ page }) => {
+    const it = (id, name) => `{ id: ${id}, name: '${name}', path: '/Users/u/${name}', size: 100000, selected: false, note: null, modified: 1, trash: false, accessed: null }`;
+    const dups = `{ total: 200000, needsFda: false, groups: [{ id: 'g', title: 'Arquivo', description: '', total: 200000, items: [${it(11, 'a.bin')}, ${it(12, 'b.bin')}] }] }`;
+    const large = `{ total: 600000, needsFda: false, groups: [{ id: 'v', title: 'Vídeos', description: '', total: 600000, items: [${it(21, 'big.mov')}] }] }`;
+    await boot(page, catsMock(`lens_duplicates: () => (${dups}), lens_large: () => (${large})`));
+    await nav(page, 'Ferramentas').click();
+    await page.locator('.tl-tile[data-tool="dups"] .tl-open').click();
+    await onCats(page);
+    await page.locator('#dock .go').click();
+    await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
+    await expect(page.getByRole('button', { name: en('Categorias'), exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await page.getByRole('button', { name: en('Revisar todos os arquivos') }).click();
+    await expect(page.locator('.fm-set-head')).toHaveCount(1); // Duplicates, not the first category with items (large files)
+  });
+
+  test('Tools: a file-category tile with the map already scanned goes straight to Categories', async ({ page }) => {
+    await boot(page, catsMock());
+    await nav(page, 'Mapa do Disco').click();
+    await page.locator('#dock .go').click();
+    await expect(page.locator('.lens-views')).toBeVisible({ timeout: 8000 });
+    await nav(page, 'Ferramentas').click();
+    await page.locator('.tl-tile[data-tool="downloads"] .tl-open').click();
+    await onCats(page);
+    await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
+  });
+
   test('the UI reports operations in progress to the backend (ui_busy) only when the state changes', async ({ page }) => {
     await boot(page, JUNK);
     expect(await calls(page, 'ui_busy')).toEqual([]);
@@ -958,9 +1035,7 @@ test.describe('gauntlet round 3', () => {
 
   test('when every Files scan step fails the results say so instead of "nothing found"', async ({ page }) => {
     const boom = `() => { throw 'falhou'; }`;
-    await boot(page, `{ scan_large_at: ${boom}, scan_downloads: ${boom}, scan_duplicates: ${boom}, scan_similar: ${boom}, cloud_scan: ${boom} }`);
-    await nav(page, 'Arquivos').click();
-    await page.locator('#dock .go').click();
+    await scanCats(page, `lens_large: ${boom}, lens_downloads: ${boom}, lens_duplicates: ${boom}, lens_similar: ${boom}, cloud_scan: ${boom}`);
     await expect(page.locator('.fl-title')).toBeVisible({ timeout: 8000 });
     await expect(page.locator('.fl-title')).toHaveText(en('Não foi possível analisar.'));
     await expect(page.locator('.fl-tile-s').first()).toHaveText(en('Não foi possível analisar esta categoria.'));
@@ -970,8 +1045,8 @@ test.describe('gauntlet round 3', () => {
   // The iCloud category of Files: a scan with empty results for the other categories, plus the given iCloud handlers.
   const FILES_EMPTY = '({ groups: [], total: 0, needsFda: false })';
   const cloudItem = (id, name, size, selected = false) => `{ id: ${id}, name: '${name}', path: '/Users/u/Library/Mobile Documents/${name}', size: ${size}, selected: ${selected}, note: null, modified: null, trash: false, accessed: null }`;
-  const bootFiles = (page, extra) => boot(page, `{ scan_large_at: () => ${FILES_EMPTY}, scan_downloads: () => ${FILES_EMPTY}, scan_duplicates: () => ${FILES_EMPTY}, scan_similar: () => ${FILES_EMPTY}, ${extra} }`);
-  const scanFiles = async (page) => { await nav(page, 'Arquivos').click(); await page.locator('#dock .go').click(); await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 }); };
+  const bootFiles = (page, extra) => boot(page, catsMock(extra));
+  const scanFiles = (page) => openCats(page);
 
   test('cancelling the iCloud eviction in Files keeps the selection made in the review', async ({ page }) => {
     await bootFiles(page, `cloud_scan: () => ({ total: 100 + 600e6, needsFda: false, groups: [{ id: 'g', title: 'Documentos', description: '', total: 100 + 600e6, items: [${cloudItem(1, 'c.txt', 100)}, ${cloudItem(2, 'big.mov', 600e6)}] }] })`);
@@ -1026,7 +1101,7 @@ test.describe('gauntlet round 3', () => {
     await scanFiles(page);
     await expect(page.locator('.fl-tile[data-cat="icloud"]')).toHaveClass(/none/);
     await expect(page.locator('.fl-tile[data-cat="icloud"] .fl-tile-s')).toHaveText(en('Nenhum arquivo grande do iCloud Drive baixado neste Mac.'));
-    await boot(page, `{ scan_large_at: () => ${FILES_EMPTY}, scan_downloads: () => ${FILES_EMPTY}, scan_duplicates: () => ({ total: 400, needsFda: false, groups: [{ id: 'd', title: 'Arquivo', description: '', total: 200, items: [${cloudItem(11, 'a', 100)}, ${cloudItem(12, 'b', 100)}] }] }), scan_similar: () => ${FILES_EMPTY}, cloud_scan: () => ({ total: 0, needsFda: true, groups: [] }) }`);
+    await boot(page, catsMock(`lens_duplicates: () => ({ total: 400, needsFda: false, groups: [{ id: 'd', title: 'Arquivo', description: '', total: 200, items: [${cloudItem(11, 'a', 100)}, ${cloudItem(12, 'b', 100)}] }] }), cloud_scan: () => ({ total: 0, needsFda: true, groups: [] })`));
     await scanFiles(page);
     const tile = page.locator('.fl-tile[data-cat="icloud"]');
     await expect(tile.locator('.fl-tile-s')).toHaveText(en('O macOS protege o iCloud Drive. Conceda Acesso Total ao Disco para listar os arquivos baixados.'));
@@ -1039,7 +1114,7 @@ test.describe('gauntlet round 3', () => {
 
   test('moving to the Trash in Files never includes iCloud selections', async ({ page }) => {
     await bootFiles(page, `cloud_scan: () => ({ total: 600e6, needsFda: false, groups: [{ id: 'g', title: 'Documentos', description: '', total: 600e6, items: [${cloudItem(2, 'big.mov', 600e6)}] }] }),
-      scan_downloads: () => ({ total: 50, needsFda: false, groups: [{ id: 'dl', title: 'Outros', description: '', total: 50, items: [${cloudItem(7, 'x.zip', 50)}] }] })`);
+      lens_downloads: () => ({ total: 50, needsFda: false, groups: [{ id: 'dl', title: 'Outros', description: '', total: 50, items: [${cloudItem(7, 'x.zip', 50)}] }] })`);
     await scanFiles(page);
     await page.locator('.fl-tile[data-cat="icloud"] .btn').click();
     await page.getByRole('checkbox', { name: en('Selecionar {name}', { name: 'big.mov' }) }).click();
@@ -1277,13 +1352,9 @@ test.describe('gauntlet round 4', () => {
   });
 
   test('finishing an iCloud eviction in Files keeps the orb that was floating', async ({ page }) => {
-    const FILES_EMPTY = '({ groups: [], total: 0, needsFda: false })';
     const item = (id, name, size) => `{ id: ${id}, name: '${name}', path: '/Users/u/Library/Mobile Documents/${name}', size: ${size}, selected: true, note: null, modified: null, trash: false, accessed: null }`;
-    await boot(page, `{ scan_large_at: () => ${FILES_EMPTY}, scan_downloads: () => ${FILES_EMPTY}, scan_duplicates: () => ${FILES_EMPTY}, scan_similar: () => ${FILES_EMPTY},
-      cloud_scan: () => ({ total: 600e6, needsFda: false, groups: [{ id: 'g', title: 'Documentos', description: '', total: 600e6, items: [${item(2, 'big.mov', 600e6)}] }] }),
-      cloud_evict: async () => { await new Promise((r) => setTimeout(r, 600)); return { freed: 600e6, outcomes: [{ id: 2, ok: true, freed: 600e6, error: null }] }; } }`);
-    await nav(page, 'Arquivos').click();
-    await page.locator('#dock .go').click();
+    await scanCats(page, `cloud_scan: () => ({ total: 600e6, needsFda: false, groups: [{ id: 'g', title: 'Documentos', description: '', total: 600e6, items: [${item(2, 'big.mov', 600e6)}] }] }),
+      cloud_evict: async () => { await new Promise((r) => setTimeout(r, 600)); return { freed: 600e6, outcomes: [{ id: 2, ok: true, freed: 600e6, error: null }] }; }`);
     await expect(page.locator('.fl-tile[data-cat="icloud"] .btn')).toBeVisible({ timeout: 8000 });
     await page.locator('.fl-tile[data-cat="icloud"] .btn').click();
     await page.getByRole('checkbox', { name: en('Selecionar {name}', { name: 'big.mov' }) }).click();
@@ -1363,10 +1434,7 @@ test.describe('gauntlet round 4', () => {
   test('Duplicates: the only open set can be collapsed', async ({ page }) => {
     const it = (id, name) => `{ id: ${id}, name: '${name}', path: '/Users/u/${name}', size: 100, selected: false, note: null, modified: 1, trash: false, accessed: null }`;
     const grp = (id, n) => `{ id: 'g${id}', title: 'Arquivo ${id}', description: '', total: 200, items: [${it(id * 10 + 1, 'a' + n)}, ${it(id * 10 + 2, 'b' + n)}] }`;
-    const empty = '({ groups: [], total: 0, needsFda: false })';
-    await boot(page, `{ scan_large_at: () => ${empty}, scan_downloads: () => ${empty}, scan_similar: () => ${empty}, scan_duplicates: () => ({ total: 400, needsFda: false, groups: [${grp(1, 1)}, ${grp(2, 2)}] }) }`);
-    await nav(page, 'Arquivos').click();
-    await page.locator('#dock .go').click();
+    await scanCats(page, `lens_duplicates: () => ({ total: 400, needsFda: false, groups: [${grp(1, 1)}, ${grp(2, 2)}] })`);
     await page.locator('.fl-tile[data-cat="dups"] .btn').click();
     const heads = page.locator('.fm-set-head');
     await expect(heads.first()).toHaveAttribute('aria-expanded', 'true');

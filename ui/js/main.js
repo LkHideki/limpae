@@ -9,7 +9,6 @@ import * as smart from './views/smartcare.js';
 import * as clean from './views/cleanup.js';
 import * as trash from './views/trash.js';
 import * as apps from './views/apps.js';
-import * as files from './views/files.js';
 import * as protect from './views/protection.js';
 import * as perf from './views/performance.js';
 import * as lens from './views/lens.js';
@@ -23,7 +22,14 @@ import { applyLangSetting, onLang, t, tn, tr } from './i18n.js';
 import { restoreBatches } from './undo.js';
 import { maybeOnboard, noticeGrant, openSettings, relaunch, showGuide, visitedSettings } from './fda.js';
 
-const VIEWS = { smart, clean, trash, protect, perf, apps, files, lens, tools, activity, settings };
+const VIEWS = { smart, clean, trash, protect, perf, apps, lens, tools, activity, settings };
+// Modules that were merged into another: an old window, link or menu request for the key lands on its successor.
+// Files is now the Categories view of the Disk Map.
+const ALIASES = { files: 'lens' };
+function resolve(id) {
+  if (Object.hasOwn(ALIASES, id)) { store.openSection = store.openSection || 'cats'; return ALIASES[id]; }
+  return id;
+}
 const view = document.getElementById('view');
 const go = createGo(document.getElementById('dock'));
 const navEl = document.getElementById('nav');
@@ -78,6 +84,7 @@ function makeCtx(seq) {
 }
 
 function navigate(id, force = false) {
+  id = resolve(id);
   if (!Object.hasOwn(VIEWS, id) || (store.busy && !force && id !== current)) return;
   if (store.busy && id !== current && !force) return;
   cleanups.forEach((f) => { try { f(); } catch (e) { /* ignore */ } });
@@ -182,7 +189,8 @@ syncIdle();
 function bootModule() {
   const m = /^#nav=([a-z]+)$/.exec(location.hash);
   try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* ignore */ }
-  return m && Object.hasOwn(VIEWS, m[1]) ? m[1] : 'smart';
+  const id = m ? resolve(m[1]) : null;
+  return id && Object.hasOwn(VIEWS, id) ? id : 'smart';
 }
 
 // Language switch in Settings: rebuilds the menu, footer and current screen in the new language.
@@ -201,5 +209,8 @@ api.settings().catch(() => null).then((st) => {
   const hash = bootModule();
   let pending = null;
   try { pending = Promise.resolve(window.__TAURI__.core.invoke('ui_ready')).catch(() => null); } catch (e) { /* browser preview */ }
-  Promise.resolve(pending).then((m) => navigate(typeof m === 'string' && Object.hasOwn(VIEWS, m) ? m : hash));
+  Promise.resolve(pending).then((m) => {
+    const id = typeof m === 'string' ? resolve(m) : null;
+    navigate(id && Object.hasOwn(VIEWS, id) ? id : hash);
+  });
 });

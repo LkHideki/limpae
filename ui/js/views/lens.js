@@ -21,7 +21,7 @@ const GAP = 10, PAD = 8, R_MIN = 46, R_MAX = 120, F_GOOD = 0.66;
 const LIST_CHUNK = 250;
 
 // Session state: survives module switch (the map stays in the backend until the next scan).
-const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun', dist: null, scanId: 0, cats: true, stale: false };
+const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun', dist: null, scanId: 0, cats: true, stale: false, handover: false, hint: null };
 
 // The views of the map, in toggle order. A new view = one entry here + its draw function in `drawView`.
 const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', label: () => t('Bolhas') }, { value: 'dist', label: () => t('Distribuição') }, { value: 'cats', label: () => t('Categorias') }];
@@ -29,6 +29,10 @@ const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', lab
 // categories (also worked out from that scan) are offered only for locations that have them.
 const hasDist = () => !!(S.dist && S.dist.files > 0);
 const viewsNow = () => VIEWS.filter((v) => (v.value !== 'dist' || hasDist()) && (v.value !== 'cats' || S.cats));
+
+// What a destination hint (`store.openSection`, set by the Tools tiles) asks the Categories view to open on. 'cats' = the
+// view with its default category. Old `#nav=files` links arrive here as 'cats'.
+const HINT_CAT = { large: 'large', dups: 'dups', similar: 'sim', downloads: 'dl', cats: null };
 
 const reducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -145,6 +149,21 @@ export function enter(ctx) {
   if (S.phase === 'cats') S.phase = S.cur ? 'map' : 'idle'; // left in the middle of the category manager
   if (!['map', 'review', 'done'].includes(S.phase) || (S.phase === 'map' && !S.cur) || (S.phase === 'review' && !S.review)) S.phase = 'idle';
 
+  // Sweep hands over the Downloads duplicates it found: the category manager opens at once, on the stored result (no
+  // scan, the map is left as it is). A handover left half-way is dropped on the next entry.
+  const hint = store.openSection;
+  store.openSection = null;
+  const handover = hint === 'handover' && files.adoptHandover();
+  if (S.handover && !handover) { S.handover = false; files.resetCats(); }
+  S.hint = null;
+  if (handover) { S.handover = true; S.phase = 'cats'; }
+  else if (Object.hasOwn(HINT_CAT, hint)) {
+    S.hint = { cat: HINT_CAT[hint] };
+    // A map with categories is already there: open on the Categories view. Otherwise the landing shows, and the first
+    // scan opens on it (a location without categories ignores the hint).
+    if (S.cats && S.cur && ['map', 'idle'].includes(S.phase) && (S.phase === 'map' || S.hasMap)) { S.phase = 'map'; S.view = 'cats'; applyHint(); }
+  }
+
   const node = (id) => S.cache.get(id);
 
   function render() {
@@ -161,8 +180,20 @@ export function enter(ctx) {
     return renderIdle();
   }
 
+  // A hint is spent once the Categories view has opened for it.
+  function applyHint() {
+    if (S.hint && S.hint.cat) files.preselect(S.hint.cat);
+    S.hint = null;
+  }
+
   // Back from the category manager: the Categories view again, with focus on the tile that was open.
-  function catsBack(cat) {
+  function catsBack(cat, how) {
+    if (S.handover) {
+      S.handover = false; files.resetCats();
+      if (how === 'back') { ctx.nav('smart'); return; }
+      S.phase = 'idle'; st = null; render();
+      return;
+    }
     S.phase = 'map'; S.view = 'cats'; S.stale = files.treeChanged();
     render();
     const el = ctx.root.querySelector(`[data-fk="tile:${cat}"]`) || ctx.root.querySelector('.cats-host [data-fk^="tile:"]') || ctx.root.querySelector('.cats-host .fl-title');
@@ -296,6 +327,8 @@ export function enter(ctx) {
       if ((S.view === 'dist' && !hasDist()) || (S.view === 'cats' && !S.cats)) S.view = 'sun';
       S.phase = loaded ? 'map' : 'idle';
       S.hasMap = loaded;
+      if (loaded && S.hint && S.cats) { S.view = 'cats'; applyHint(); }
+      S.hint = null;
       if (loaded) play('found');
     } else S.phase = 'idle';
     render();

@@ -6,15 +6,15 @@ export const store = {
   junk: null, junkSel: new Set(),
   trash: null, trashSel: new Set(), trashSelRef: null,   // trashSel = items marked for emptying (all, by default)
   apps: null,
-  large: null, largeMb: 500, largeSel: new Set(),
+  largeMb: 500,      // default large-file size until the settings load (the saved value lives in settings.largeFileMb)
   smart: { phase: 'idle', rev: 0, tiles: {}, freed: {}, trashed: {}, mods: [], inc: {}, sum: {}, snap: {}, out: {}, apps: null, stopped: false },
   cleanup: { phase: 'idle', freed: 0, failed: 0 },
   trashUi: { phase: 'idle', freed: 0 },
-  files: { phase: 'idle', moved: 0 },
-  filesFrom: null,   // duplicates result in Downloads handed over by Sweep (review in Files)
+  files: { phase: 'idle', moved: 0 },   // phase of the category manager in the Disk Map page
+  filesFrom: null,   // duplicates result in Downloads handed over by Sweep (reviewed in the Disk Map's categories)
   icons: new Map(),
   settings: null,
-  openSection: null,   // section hint for the destination module (Toolbox); the module may read and clear it
+  openSection: null,   // section hint for the destination module: Toolbox tile id, 'cats' or 'handover' (Disk Map); the module reads and clears it
 };
 
 export const bump = () => { store.rev++; };

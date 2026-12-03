@@ -80,7 +80,6 @@ export const MODS = [
   { id: 'protect', label: () => t('Segurança'), glyph: 'shield' },
   { id: 'perf', label: () => t('Velocidade'), glyph: 'bolt' },
   { id: 'apps', label: () => t('Aplicativos'), glyph: 'apps' },
-  { id: 'files', label: () => t('Arquivos'), glyph: 'folder' },
   { id: 'lens', label: () => t('Mapa do Disco'), glyph: 'lens' },
   { id: 'tools', label: () => t('Ferramentas'), glyph: 'tools' },
   { spacer: true },

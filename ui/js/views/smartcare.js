@@ -161,6 +161,8 @@ export function enter(ctx) {
     else if (m.id === 'files') store.files.phase = store.filesFrom && store.filesFrom.groups.length ? 'review' : 'idle';
     else if (m.id === 'trash') store.trashUi.phase = store.trash && countItems(store.trash) ? 'review' : 'idle';
     else if (m.id === 'apps') primeApps();
+    // Files is reviewed in the Disk Map now; the hint makes it open the handed-over duplicates.
+    if (m.id === 'files') { store.openSection = store.filesFrom && store.filesFrom.groups.length ? 'handover' : 'cats'; ctx.nav('lens'); return; }
     ctx.nav(m.id);
   }
 

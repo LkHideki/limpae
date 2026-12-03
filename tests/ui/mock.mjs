@@ -1,3 +1,4 @@
+import { DICT } from '../../ui/js/i18n/dict/index.js';
 // A fake `window.__TAURI__` installed before the app loads. Every invoke is recorded in `window.__calls`;
 // `handlers` (JS source of an object literal of functions, evaluated in the page) override the defaults.
 // `nativeMenu: true` adds a fake `window.__TAURI__.menu` (+ `dpi`): every popup is recorded in `window.__menus` as
@@ -50,3 +51,35 @@ export async function boot(page, handlers = '{}', { storage = {}, hash = '', nat
 }
 
 export const calls = (page, cmd) => page.evaluate((c) => window.__calls.filter((x) => x.cmd === c), cmd);
+
+// ---- The Disk Map page with its Categories view (the former Files module) ----
+const EMPTY_RES = '({ groups: [], total: 0, needsFda: false })';
+const MAP_NODE = (id, name, extra = {}) => ({ id, parent: 1, name, path: '/Users/u/' + name, size: 5e6, isDir: false, kind: 'file', items: 0, selectable: true, drillable: false, ...extra });
+const MAP_ROOT = MAP_NODE(1, 'u', { parent: null, isDir: true, kind: 'dir', items: 4, drillable: true, size: 100e6 });
+const MAP_TREE = { 1: { node: MAP_ROOT, crumbs: [{ id: 1, name: 'u' }], children: [MAP_NODE(3, 'movie.mov', { size: 40e6 })] } };
+
+// Handlers (JS source of an object literal) for the Disk Map on the home folder, with empty results for the four
+// categories computed from its scan. `extra` (entries `name: fn, ...`) replaces or adds handlers.
+export const catsMock = (extra = '') => `{
+  lens_roots: () => [{ index: 0, path: '/Users/u', root: null, isVolume: false, total: 1e9, used: 5e8, name: 'u' }],
+  lens_scan: () => ({ root: ${JSON.stringify(MAP_ROOT)}, nodes: 20, treeBytes: 100, volumeTotal: 1e9, volumeUsed: 5e8 }),
+  lens_children: ({ nodeId }) => (${JSON.stringify(MAP_TREE)})[nodeId],
+  lens_large: () => ${EMPTY_RES}, lens_downloads: () => ${EMPTY_RES}, lens_duplicates: () => ${EMPTY_RES}, lens_similar: () => ${EMPTY_RES},
+  ${extra}
+}`;
+
+// Opens the Disk Map, scans, shows the Categories view and waits for its tiles.
+export async function openCats(page, { timeout = 8000 } = {}) {
+  const en = (key) => DICT[key]?.en ?? key;
+  await page.locator('#nav').getByRole('button', { name: en('Mapa do Disco'), exact: true }).click();
+  await page.locator('#dock .go').click();
+  await page.locator('.lens-views').waitFor({ timeout });
+  await page.locator('.lens-views').getByRole('button', { name: en('Categorias'), exact: true }).click();
+  await page.locator('.fl-tiles').waitFor({ timeout });
+}
+
+// boot + openCats: the Files categories as they are reached now.
+export async function scanCats(page, extra = '', opts) {
+  await boot(page, catsMock(extra), opts);
+  await openCats(page);
+}

@@ -1,4 +1,4 @@
-// Files: large and old files, duplicates, similar images and downloads.
+// File categories of the Disk Map page: large and old files, duplicates, similar images, downloads and iCloud.
 // Nothing comes preselected; the action is move to Trash ("Remover do Mac" in the iCloud category, which only evicts
 // the local copy and never deletes anything from iCloud); the UI only sends registry ids, never paths.
 // Names and paths come from disk (untrusted): only textContent / createElement.
@@ -9,7 +9,7 @@ import { icon, groupIcon } from '../art.js';
 import { api } from '../api.js';
 import { store, selectedSize, pruneResult, bump, countItems } from '../store.js';
 import { bytesParts, fmtBytes, fmtNum, plural } from '../format.js';
-import { confirmDialog, confirmRestart, failuresSheet, stage, checkbox, segmented, managerBar } from '../ui.js';
+import { confirmDialog, failuresSheet, stage, checkbox, segmented, managerBar } from '../ui.js';
 import { outcomesToFailures, realFailures, stopDock } from '../actions.js';
 import { attachMenu, selectMenuButton } from '../menus.js';
 import { quickLook, quickLookRow } from '../quicklook.js';
@@ -161,14 +161,14 @@ function accessText(sec) {
 
 // State that survives module switch (the view is recreated on every entry).
 const S = {
-  locs: null, loc: 0,
-  res: null,            // { large, dups, sim, dl, icloud, loc, locName, minMb, full }; each one is a ScanResult or null
+  res: null,            // { large, dups, sim, dl, icloud, locName, minMb }; each one is a ScanResult or null
   lsel: new Set(),      // selection of Large and old
   sel: new Set(),       // selection of duplicates, similar images and downloads (ids are unique)
   csel: new Set(),      // selection of the iCloud category (evicted, never sent to the Trash)
   optimize: undefined,  // macOS "Optimize Mac Storage": undefined = not asked yet, null = unknown, else boolean
   cat: 'large', view: 'kind', open: new Set(), limits: new Map(), thumbs: new Map(),
   q: '', sort: 'size', show: 'all',
+  pref: null,           // category the "Review all files" button opens on (from a Tools tile), when it has items
   run: null,            // Disk Map page: { scanId, why: 'cancelled' | 'stale' } when the analysis of that scan did not finish
   removed: false,       // something was removed or evicted since the results were worked out
 };
@@ -247,8 +247,7 @@ function largeSections(result, view) {
   return out.filter((sec) => sec.items.length);
 }
 
-// The overview under a results title: headline, "review all" and one tile per category. Shared by the standalone
-// module and the Disk Map page; `rescan` redoes the analysis, `open(cat)` goes to the manager.
+// The overview under a results title: headline, "review all" and one tile per category. `rescan` redoes the analysis, `open(cat)` goes to the manager.
 function resultsBody(ctx, r, { open, rescan }) {
   const dup = reclaim(r.dups), sim = reclaim(r.sim);
   const dlTop = r.dl && r.dl.groups[0];
@@ -290,7 +289,7 @@ function resultsBody(ctx, r, { open, rescan }) {
     h('h2', { class: 'fl-title' }, allFailed ? t('Não foi possível analisar.') : total ? t('Você tem {files} para revisar.', { files: plural(total, 'arquivo', 'arquivos') }) : t('Nada para revisar por aqui.')),
     h('p', { class: 'sub fl-sub' }, allFailed ? t('Tente de novo em instantes.') : total ? t('Revise cada categoria. Nada é selecionado nem removido sem a sua escolha.') : t('Tente outro local ou um tamanho mínimo menor.')),
     allFailed ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: rescan }, t('Analisar de novo')) : null,
-    total ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: () => open(CATS.find((c) => countOf(c.id))?.id || 'large') }, t('Revisar todos os arquivos')) : null,
+    total ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: () => open(CATS.find((c) => c.id === S.pref && countOf(c.id))?.id || CATS.find((c) => countOf(c.id))?.id || 'large') }, t('Revisar todos os arquivos')) : null,
     h('div', { class: 'fl-tiles', dataset: { n: tiles.length } }, tiles.map((tile) => h('div', { class: 'fl-tile' + (tile.n ? '' : ' none') + (failed.has(tile.cat) ? ' failed' : ''), dataset: { cat: tile.cat } },
       h('span', { class: 'fl-tile-ic' }, fi(tile.ic, 26)),
       h('div', { class: 'fl-tile-t' }, tile.n ? tile.title : tile.label),
@@ -301,159 +300,7 @@ function resultsBody(ctx, r, { open, rescan }) {
   ];
 }
 
-export function enter(ctx) {
-  const F = store.files;
-  let st = null, cancelled = false;
-  // Results worked out for the Disk Map page belong to that page (they carry its scan id): this module starts clean.
-  if (S.res && S.res.embedded) { resetCats(); F.phase = 'idle'; }
-
-  // Sweep hands over the Downloads duplicates ("review" phase): opens the manager with only that category, with nothing
-  // checked. "Back" returns to Sweep.
-  if (store.filesFrom && F.phase === 'review' && (!S.res || S.res.fromRef !== store.filesFrom)) {
-    S.res = { large: null, dups: store.filesFrom, sim: null, dl: null, icloud: null, loc: 0, locName: 'Downloads', minMb: largeMb(), full: false, largeRef: null, ownsStore: false, fromRef: store.filesFrom, fromSmart: true };
-    S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map(); S.cat = 'dups'; S.q = ''; S.show = 'all';
-  }
-  // Back goes to Sweep only when the manager was entered from it in this visit; a handed-over result reopened from
-  // the landing ("Back to results") returns to the landing.
-  const cameFromSweep = !!(S.res && S.res.fromSmart && F.phase === 'review');
-  if (!S.res && !['idle', 'scanning'].includes(F.phase)) F.phase = 'idle';
-  if (F.phase === 'scanning' || F.phase === 'moving') F.phase = 'idle';
-
-  function ensureStage() {
-    if (!st) { st = stage('files', 'folder', 260); mount(ctx.root, st.el); }
-    ctx.reserveDock(true);
-    st.busy(false);
-  }
-
-  function render() { return keepPhaseFocus(ctx.root, paintScreen); }
-
-  const rv = reviewer(ctx, {
-    render,
-    stage: () => { ensureStage(); return st; },
-    freshStage: () => { st = null; ensureStage(); return st; },
-    dropStage: () => { st = null; },
-    back: () => {
-      if (S.res.fromSmart && cameFromSweep) { F.phase = 'idle'; ctx.nav('smart'); return; }
-      F.phase = S.res.full ? 'results' : 'idle';
-      render();
-    },
-    more: () => { F.phase = S.res.full ? 'results' : 'review'; render(); },
-    finish: () => { S.res = null; F.phase = 'idle'; render(); },
-  });
-  ctx.onCleanup(rv.teardown);
-
-  function paintScreen() {
-    rv.teardown();
-    ctx.onBack(null);
-    if (F.phase === 'review' && S.res) return rv.renderManager();
-    if (F.phase === 'results' && S.res && S.res.full) return renderResults();
-    ensureStage();
-    if (F.phase === 'done') return rv.renderDone();
-    return renderIdle();
-  }
-
-  // ---------- Start ----------
-  function renderIdle() {
-    F.phase = 'idle';
-    const select = h('select', { class: 'fl-select', 'aria-label': t('Local para analisar'), onChange: (e) => { S.loc = Number(e.target.value); } },
-      (S.locs || [{ index: 0, name: HOME_NAME, free: 0, total: 0 }]).map((l) => h('option', { value: l.index, selected: l.index === S.loc }, l.total ? t('{name} · {free} livres', { name: locLabel(l.name), free: fmtBytes(l.free) }) : locLabel(l.name))));
-    const feats = [['folder', t('Arquivos grandes e antigos')], ['copy', t('Duplicados')], ['image', t('Imagens parecidas')], ['download', t('Downloads')], ['cloud', t('Baixados do iCloud')]];
-    st.show(h('h1', { class: 'h1' }, t('Arquivos')),
-      h('p', { class: 'sub' }, t('Organize seus arquivos e reduza a bagunça em poucos cliques.')),
-      h('ul', { class: 'feats' }, feats.map(([ic, txt]) => h('li', null, h('span', { class: 'feat-chip' }, fi(ic, 17)), txt))),
-      h('div', { class: 'fl-where' },
-        h('label', { class: 'fl-lab' }, t('Local')),
-        h('div', { class: 'fl-select-wrap' }, fi('disk', 18), select, fi('down', 15)),
-        h('label', { class: 'fl-lab' }, t('Arquivos grandes a partir de')),
-        sizeChooser()),
-      S.res ? h('div', { class: 'row-actions', style: 'margin-top:18px' }, h('button', { class: 'btn sm', type: 'button', onClick: () => { F.phase = S.res.full ? 'results' : 'review'; render(); } }, t('Voltar aos resultados'))) : null);
-    ctx.setDock({ label: t('Analisar'), mod: 'files', onClick: scan });
-    if (!S.locs) {
-      api.clutterLocations().then((l) => { if (!ctx.alive) return; S.locs = l; S.loc = Math.min(S.loc, l.length - 1); if (F.phase === 'idle' && st) renderIdle(); }).catch(() => {});
-    }
-  }
-
-  // ---------- Scan ----------
-  async function scan() {
-    const loc = S.loc, mb = largeMb();
-    const home = loc === 0;
-    const steps = [
-      { k: 'large', task: 'large', label: t('Arquivos grandes e antigos'), run: () => api.largeAt(loc, mb) },
-      home && { k: 'dl', task: 'downloads', label: t('Downloads'), run: () => api.downloads() },
-      { k: 'dups', task: 'duplicates', label: t('Duplicados'), run: () => api.duplicates(loc) },
-      { k: 'sim', task: 'similar', label: t('Imagens parecidas'), run: () => api.similar(loc) },
-      home && { k: 'icloud', task: 'icloud', label: t('Baixados do iCloud'), run: () => api.cloudScan() },
-    ].filter(Boolean);
-    cancelled = false;
-    F.phase = 'scanning';
-    play('start');
-    ctx.setBusy(true);
-    ensureStage();
-    st.busy(true);
-    const ticker = h('div', { class: 'ticker' });
-    const rows = new Map(steps.map((x) => [x.k, h('li', { class: 'fl-step', dataset: { st: 'wait' } }, h('span', { class: 'fl-step-ic' }), h('span', { class: 'fl-step-nm' }, x.label), h('span', { class: 'fl-step-sum' }))]));
-    const mark = (k, state, text = '') => {
-      const li = rows.get(k);
-      li.dataset.st = state;
-      mount(li.firstChild, state === 'run' ? h('i', { class: 'spin' }) : state === 'done' ? icon('check', 14) : state === 'skip' ? icon('dash', 14) : null);
-      li.lastChild.textContent = text;
-    };
-    st.show(h('h1', { class: 'h1' }, t('Analisando…')), h('p', { class: 'sub' }, locLabel(S.locs && S.locs[loc] ? S.locs[loc].name : HOME_NAME)), h('ul', { class: 'fl-steps' }, [...rows.values()]), ticker);
-    let current = '';
-    ctx.onProgress((p) => { if (p.task === current) ticker.textContent = p.path || ''; });
-    ctx.setDock({ label: t('Parar'), busy: true, mod: 'files', onClick: () => { cancelled = true; ctx.setDock({ label: t('Parando'), busy: true, disabled: true, mod: 'files' }); api.cancel().catch(() => {}); } });
-    const out = {}, failed = new Set(); // failed: steps that threw, so their empty result is not read as "nothing found"
-    let okSteps = 0;
-    for (const step of steps) {
-      if (cancelled) break;
-      current = step.task;
-      ticker.textContent = '';
-      mark(step.k, 'run');
-      try {
-        const r = await step.run();
-        if (cancelled) break;
-        out[step.k] = r;
-        okSteps++;
-        mark(step.k, 'done', plural(countItems(r), 'item', 'itens'));
-      } catch (e) {
-        if (cancelled) break;
-        out[step.k] = { groups: [], total: 0, needsFda: false };
-        failed.add(step.k);
-        mark(step.k, 'skip', t('não concluído'));
-      }
-    }
-    ctx.setBusy(false);
-    if (!ctx.alive) return;
-    if (cancelled) { F.phase = 'idle'; return render(); }
-    const empty = { groups: [], total: 0, needsFda: false };
-    S.res = { large: out.large || empty, dl: out.dl || (home ? empty : null), dups: out.dups || empty, sim: out.sim || empty, icloud: out.icloud || (home ? empty : null), loc, locName: S.locs && S.locs[loc] ? S.locs[loc].name : HOME_NAME, minMb: mb, full: true, largeRef: null, ownsStore: home, failed, steps: steps.length };
-    S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
-    S.optimize = undefined; // asked again the next time the iCloud category is opened
-    if (home) { store.large = S.res.large; store.largeSel = S.lsel; }
-    S.res.largeRef = store.large;
-    bump();
-    F.phase = 'results';
-    play(okSteps ? 'found' : 'error'); // every step failed: no success chime over a screen of "not completed"
-    render();
-  }
-
-  // ---------- Results (blocks) ----------
-  function renderResults() {
-    st = null;
-    ctx.reserveDock(false);
-    ctx.setDock(null);
-    const r = S.res;
-    const el = h('section', { class: 'fl-results enter', dataset: { mod: 'files' }, 'aria-label': t('Resultados') },
-      h('div', { class: 'fl-bar' }, h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (await confirmRestart('files')) { F.phase = 'idle'; render(); } } }, icon('back', 15), t('Recomeçar')),
-        h('span', { class: 'fl-where-tag' }, locLabel(r.locName))),
-      resultsBody(ctx, r, { open: rv.open, rescan: scan }));
-    mount(ctx.root, el);
-  }
-
-  render();
-}
-
-// Manager, removal and done screen, shared by the standalone module and the Disk Map page. `env` supplies what differs:
+// Manager, removal and done screen of the categories (the Disk Map page and the Sweep handover). `env` supplies what differs:
 // render() repaints the screen, stage()/freshStage()/dropStage() manage the orb screen, and back()/more()/finish() are
 // the exits (Back, "Review more items", "Done").
 function reviewer(ctx, env) {
@@ -478,7 +325,6 @@ function reviewer(ctx, env) {
       S.res[c.id] = pruned;
       for (const id of okIds) selOf(c.id).delete(id);
     }
-    if (S.res.ownsStore && store.large === S.res.largeRef) { store.large = S.res.large; S.res.largeRef = store.large; }
     if (S.res.fromSmart) { store.filesFrom = S.res.dups; S.res.fromRef = store.filesFrom; }
   }
 
@@ -880,14 +726,29 @@ const isStale = (e) => !!e && (e.message === STALE_MSG || e.message === tr(STALE
 
 // A new Disk Map scan (or a dropped map) starts the categories over.
 export function resetCats() {
-  S.res = null; S.run = null; S.removed = false;
+  S.res = null; S.run = null; S.removed = false; S.pref = null;
   S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
   S.optimize = undefined; S.q = ''; S.show = 'all';
 }
 // Something was removed from the categories since the scan: the page's map no longer matches the disk.
 export const treeChanged = () => S.removed;
+// "Review all files" opens on this category (when it has items), as the Tools tile that led here asked.
+export function preselect(cat) { S.pref = cat; }
 // Makes `catsScreen` open the manager on this category.
 export function openCat(cat) { if (cat === 'icloud') S.optimize = undefined; S.cat = cat; store.files.phase = 'review'; }
+// Sweep hands over the duplicates it found in Downloads (`store.filesFrom`): the manager opens with only that category
+// and nothing checked. Returns false when there is nothing to hand over. The pruning in `reviewer` keeps `filesFrom`
+// in step with what the user removes, so Sweep shows the same result when the user goes back.
+export function adoptHandover() {
+  const from = store.filesFrom;
+  if (!from || !from.groups.length) return false;
+  S.res = { large: null, dups: from, sim: null, dl: null, icloud: null, locName: 'Downloads', minMb: largeMb(), fromRef: from, fromSmart: true }; // i18n-ignore (folder name)
+  S.run = null; S.removed = false;
+  S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
+  S.cat = 'dups'; S.q = ''; S.show = 'all'; S.optimize = undefined;
+  store.files.phase = 'review';
+  return true;
+}
 
 // The overview (progress, then the category tiles) inside `host`. Starts the analysis the first time it is shown for
 // `scanId`; after a Stop or a stale tree it waits for the user. `onRun(true|false)` tells the page when it is busy.
@@ -1013,7 +874,7 @@ export function catsPane(ctx, { host, scanId, home, locName, onOpen, onRescan, o
     }
     const empty = { groups: [], total: 0, needsFda: false };
     S.res = { large: out.large || empty, dl: out.dl || (home ? empty : null), dups: out.dups || empty, sim: out.sim || empty, icloud: out.icloud || (home ? empty : null),
-      loc: 0, locName, minMb: mb, full: true, embedded: true, scanId, largeRef: null, ownsStore: false, failed, steps: steps.length };
+      locName, minMb: mb, scanId, failed, steps: steps.length };
     S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
     S.optimize = undefined; // asked again the next time the iCloud category is opened
     S.removed = false;
@@ -1026,11 +887,11 @@ export function catsPane(ctx, { host, scanId, home, locName, onOpen, onRescan, o
 }
 
 // The full-screen part of the categories on the Disk Map page: manager, removal and done screen. `back(cat)` returns to
-// the page; `cat` is the category that was open, so focus can return to its tile.
+// the page; `cat` is the category that was open (focus returns to its tile) and `how` is 'back' or 'done'.
 export function catsScreen(ctx, { back }) {
   const F = store.files;
   let st = null;
-  const leave = () => { F.phase = 'idle'; back(S.cat); };
+  const leave = (how = 'back') => { F.phase = 'idle'; back(S.cat, how); };
   function ensureStage() {
     if (!st) { st = stage('files', 'folder', 260); mount(ctx.root, st.el); }
     ctx.reserveDock(true);
@@ -1041,9 +902,9 @@ export function catsScreen(ctx, { back }) {
     stage: () => { ensureStage(); return st; },
     freshStage: () => { st = null; ensureStage(); return st; },
     dropStage: () => { st = null; },
-    back: leave,
+    back: () => leave('back'),
     more: () => { F.phase = 'review'; render(); },
-    finish: leave,
+    finish: () => leave('done'),
   });
   ctx.onCleanup(rv.teardown);
   function render() { return keepPhaseFocus(ctx.root, paint); }

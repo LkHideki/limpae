@@ -85,11 +85,6 @@ export const api = {
   // Resolve to whether the panel is showing afterwards (a second request for the same item closes it).
   quickLook: (id) => call('quick_look', { id }),
   quickLookClose: () => call('quick_look_close', {}, { quiet: true }),
-  clutterLocations: () => call('clutter_locations', undefined, { quiet: true }),
-  duplicates: (location) => call('scan_duplicates', { location }),
-  similar: (location) => call('scan_similar', { location }),
-  downloads: () => call('scan_downloads'),
-  largeAt: (location, minMb) => call('scan_large_at', { location, minMb }),
   thumb: (id) => call('thumb', { id }, { quiet: true }),
   appsOverview: () => call('apps_overview'),
   appMeta: () => call('app_meta', undefined, { quiet: true }),

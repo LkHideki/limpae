@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { DICT } from '../../ui/js/i18n/dict/index.js';
-import { boot, calls } from './mock.mjs';
+import { boot, calls, scanCats } from './mock.mjs';
 
 const en = (key, p = {}) => (DICT[key]?.en ?? key).replace(/\{(\w+)\}/g, (m, k) => (k in p ? String(p[k]) : m));
 const nav = (page, key) => page.locator('#nav').getByRole('button', { name: en(key), exact: true });
@@ -110,13 +110,8 @@ test.describe('Quick Look with Space', () => {
   });
 
   test('Files: Space previews the focused row, not a checkbox', async ({ page }) => {
-    const empty = '({ groups: [], total: 0, needsFda: false })';
-    await boot(page, `{ ${QL}
-      scan_large_at: () => ({ total: 3000, needsFda: false, groups: [{ id: 'large', title: 'Arquivos grandes', description: '', total: 3000, items: [${item(7, 'big.mov', 2000)}, ${item(8, 'other.zip')}] }] }),
-      scan_downloads: () => ${empty}, scan_duplicates: () => ${empty}, scan_similar: () => ${empty} }`);
-    await nav(page, 'Arquivos').click();
-    await page.locator('#dock .go').click();
-    await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
+    await scanCats(page, `${QL}
+      lens_large: () => ({ total: 3000, needsFda: false, groups: [{ id: 'large', title: 'Arquivos grandes', description: '', total: 3000, items: [${item(7, 'big.mov', 2000)}, ${item(8, 'other.zip')}] }] })`);
     await page.locator('.fl-tile[data-cat="large"] .btn').click();
     const row = page.locator('.fm-row').first();
     await expect(row).toBeVisible();
@@ -136,14 +131,10 @@ test.describe('Quick Look with Space', () => {
     await expect.poll(() => ql(page)).toHaveLength(2);
   });
 
-  const FILES = `{ ${QL}
-      scan_large_at: () => ({ total: 3000, needsFda: false, groups: [{ id: 'large', title: 'Arquivos grandes', description: '', total: 3000, items: [${item(7, 'big.mov', 2000)}, ${item(8, 'other.zip')}] }] }),
-      scan_downloads: () => ({ groups: [], total: 0, needsFda: false }), scan_duplicates: () => ({ groups: [], total: 0, needsFda: false }), scan_similar: () => ({ groups: [], total: 0, needsFda: false }) }`;
+  const FILES = `${QL}
+      lens_large: () => ({ total: 3000, needsFda: false, groups: [{ id: 'large', title: 'Arquivos grandes', description: '', total: 3000, items: [${item(7, 'big.mov', 2000)}, ${item(8, 'other.zip')}] }] })`;
   async function openLarge(page) {
-    await boot(page, FILES);
-    await nav(page, 'Arquivos').click();
-    await page.locator('#dock .go').click();
-    await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
+    await scanCats(page, FILES);
     await page.locator('.fl-tile[data-cat="large"] .btn').click();
     await expect(page.locator('.fm-row').first()).toBeVisible();
   }

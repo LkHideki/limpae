@@ -1,19 +1,19 @@
 import { test, expect } from '@playwright/test';
 import { DICT } from '../../ui/js/i18n/dict/index.js';
-import { boot, calls } from './mock.mjs';
+import { boot, calls, catsMock } from './mock.mjs';
 
 const en = (key, p = {}) => (DICT[key]?.en ?? key).replace(/\{(\w+)\}/g, (m, k) => (k in p ? String(p[k]) : m));
 const nav = (page, key) => page.locator('#nav').getByRole('button', { name: en(key), exact: true });
 
-const EMPTY = '({ groups: [], total: 0, needsFda: false })';
 const settings = (extra = '') => `get_settings: () => ({ ignored: [], smartCare: {}, menuBar: false, notifyTrashGb: null, notifyLowDiskGb: null, sounds: false, permanentDelete: false, lastSmartCare: null, language: 'en'${extra} })`;
-const files = (extra = '') => `{ scan_large_at: () => ${EMPTY}, scan_downloads: () => ${EMPTY}, scan_duplicates: () => ${EMPTY}, scan_similar: () => ${EMPTY}, ${extra} }`;
+// The chooser lives on the Disk Map landing; the analysis runs from the Categories view.
+const files = (extra = '') => catsMock(extra);
 const saved = async (page) => (await calls(page, 'set_settings')).map((c) => c.args.settings.largeFileMb);
 
 test.describe('large-file size', () => {
   test('any size typed under Other… is saved and used by Analyze', async ({ page }) => {
     await boot(page, files(settings(', largeFileMb: 500')));
-    await nav(page, 'Arquivos').click();
+    await nav(page, 'Mapa do Disco').click();
     const sizes = page.getByRole('group', { name: en('Tamanho mínimo') });
     await expect(sizes.getByRole('button', { name: '500 MB' })).toHaveAttribute('aria-pressed', 'true');
     await sizes.getByRole('button', { name: en('Outro…') }).click();
@@ -26,13 +26,14 @@ test.describe('large-file size', () => {
     await expect(sizes.getByRole('button', { name: '70 MB' })).toHaveAttribute('aria-pressed', 'true');
     await expect(sizes.getByRole('button', { name: '500 MB' })).toHaveAttribute('aria-pressed', 'false');
     await page.locator('#dock .go').click();
+    await page.locator('.lens-views').getByRole('button', { name: en('Categorias'), exact: true }).click();
     await expect(page.locator('.fl-tiles')).toBeVisible({ timeout: 8000 });
-    expect((await calls(page, 'scan_large_at'))[0].args.minMb).toBe(70);
+    expect((await calls(page, 'lens_large'))[0].args.minMb).toBe(70);
   });
 
   test('out-of-range or malformed sizes are flagged and never saved; GB accepts a decimal comma', async ({ page }) => {
     await boot(page, files(settings(', largeFileMb: 500')));
-    await nav(page, 'Arquivos').click();
+    await nav(page, 'Mapa do Disco').click();
     await page.getByRole('button', { name: en('Outro…') }).click();
     const field = page.getByRole('textbox', { name: en('Tamanho mínimo personalizado') });
     for (const bad of ['5', '200000', 'abc', '-3']) {
@@ -49,9 +50,9 @@ test.describe('large-file size', () => {
     expect(await saved(page)).toContain(1500);
   });
 
-  test('a saved custom size is shown when Files opens', async ({ page }) => {
+  test('a saved custom size is shown when the Disk Map opens', async ({ page }) => {
     await boot(page, files(settings(', largeFileMb: 70')));
-    await nav(page, 'Arquivos').click();
+    await nav(page, 'Mapa do Disco').click();
     const sizes = page.getByRole('group', { name: en('Tamanho mínimo') });
     await expect(sizes.getByRole('button', { name: '70 MB' })).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByRole('textbox', { name: en('Tamanho mínimo personalizado') })).toHaveValue('70');

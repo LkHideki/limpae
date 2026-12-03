@@ -22,16 +22,17 @@ function ti(name, size = 18, cls = '') {
 }
 
 // getTools: a function because the language is only known after the module is loaded.
-// to = module id (ctx.nav); `mod` gives the tile color. No internal section: the modules do not read a section hint.
+// to = module id (ctx.nav); `mod` gives the tile color. `store.openSection` carries the tile id; only the Disk Map reads it
+// (the file-category tiles open its Categories view on that category), the other modules ignore it.
 const getTools = () => [
   { id: 'junk', name: t('Lixo do sistema'), desc: t('Caches, registros e restos que os apps recriam sozinhos.'), ic: 'clean', mod: 'clean', to: 'clean' },
   { id: 'trash', name: t('Lixeira'), desc: t('Veja o que há na Lixeira e esvazie de uma vez.'), ic: 'trash', mod: 'trash', to: 'trash' },
   { id: 'ai', name: t('Lixo de IA'), desc: t('Modelos e caches de ferramentas de IA que ocupam espaço.'), ic: 'chip', mod: 'clean', to: 'clean' },
   { id: 'mail', name: t('Anexos do Mail'), desc: t('Anexos baixados pelo Mail que já estão no servidor.'), ic: 'mail', mod: 'clean', to: 'clean' },
-  { id: 'large', name: t('Arquivos grandes e antigos'), desc: t('Arquivos pesados que talvez você não use mais.'), ic: 'folder', mod: 'files', to: 'files' },
-  { id: 'dups', name: t('Duplicados'), desc: t('Cópias idênticas de arquivos em pastas diferentes.'), ic: 'copy', mod: 'files', to: 'files' },
-  { id: 'similar', name: t('Imagens parecidas'), desc: t('Fotos quase iguais, com a melhor cópia marcada.'), ic: 'image', mod: 'files', to: 'files' },
-  { id: 'downloads', name: t('Downloads'), desc: t('Arquivos da pasta Downloads, agrupados pelo app que os baixou.'), ic: 'download', mod: 'files', to: 'files' },
+  { id: 'large', name: t('Arquivos grandes e antigos'), desc: t('Arquivos pesados que talvez você não use mais.'), ic: 'folder', mod: 'files', to: 'lens' },
+  { id: 'dups', name: t('Duplicados'), desc: t('Cópias idênticas de arquivos em pastas diferentes.'), ic: 'copy', mod: 'files', to: 'lens' },
+  { id: 'similar', name: t('Imagens parecidas'), desc: t('Fotos quase iguais, com a melhor cópia marcada.'), ic: 'image', mod: 'files', to: 'lens' },
+  { id: 'downloads', name: t('Downloads'), desc: t('Arquivos da pasta Downloads, agrupados pelo app que os baixou.'), ic: 'download', mod: 'files', to: 'lens' },
   { id: 'uninstall', name: t('Desinstalador'), desc: t('Remova apps por completo, com todos os arquivos relacionados.'), ic: 'apps', mod: 'apps', to: 'apps' },
   { id: 'updater', name: t('Atualizador'), desc: t('Acompanhe as versões mais recentes dos seus apps.'), ic: 'refresh', mod: 'apps', to: 'apps' },
   { id: 'leftovers', name: t('Restos de apps'), desc: t('Encontre o que sobrou de apps que já foram removidos.'), ic: 'unlink', mod: 'apps', to: 'apps' },
