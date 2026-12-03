@@ -38,6 +38,8 @@ export default {
   // Disk Map (cmd_lens.rs)
   'Local não encontrado. Atualize a lista.': { en: 'Location not found. Refresh the list.', id: 'Lokasi tidak ditemukan. Muat ulang daftar.' },
   'Nenhum mapa disponível. Analise o espaço de novo.': { en: 'No map available. Scan the space again.', id: 'Tidak ada peta yang tersedia. Pindai ruang lagi.' },
+  'O disco mudou desde a análise. Analise de novo.': { en: 'The disk has changed since the scan. Scan again.', id: 'Disk berubah sejak pemindaian. Pindai lagi.' },
+  'Este local não tem categorias de arquivos.': { en: 'This location has no file categories.', id: 'Lokasi ini tidak memiliki kategori file.' },
   'Item desconhecido. Analise o espaço de novo.': { en: 'Unknown item. Scan the space again.', id: 'Item tidak dikenal. Pindai ruang lagi.' },
   'Não foi possível ler este local.': { en: 'Couldn’t read this location.', id: 'Tidak dapat membaca lokasi ini.' },
   'Nenhum dos itens selecionados pode ser removido.': { en: 'None of the selected items can be removed.', id: 'Tidak ada item yang dipilih yang dapat dihapus.' },

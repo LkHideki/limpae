@@ -80,10 +80,13 @@ pub fn scan_large(home: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
 
 /// Large files (path, allocated bytes) as items grouped by kind, biggest first.
 pub(crate) fn group_files(files: Vec<(PathBuf, u64)>) -> Vec<Group> {
+    group_items(files.into_iter().map(|(path, bytes)| Item::new(path, bytes, Policy::MoveToTrash)).collect())
+}
+
+/// Items of large files grouped by kind, biggest first. User files are never pre-selected.
+pub(crate) fn group_items(items: Vec<Item>) -> Vec<Group> {
     let mut groups: Vec<Vec<Item>> = KINDS.iter().map(|_| Vec::new()).collect();
-    for (path, bytes) in files {
-        let mut item = Item::new(path, bytes, Policy::MoveToTrash);
-        // User files are never pre-selected.
+    for mut item in items {
         item.selected = false;
         groups[kind_of(&item.path)].push(item);
     }

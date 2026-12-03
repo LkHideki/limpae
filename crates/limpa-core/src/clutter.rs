@@ -18,6 +18,7 @@ use rayon::prelude::*;
 use crate::disk::disk_info;
 use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::large;
+use crate::lens::{CANDIDATE_MIN_BYTES, LensTree};
 use crate::model::{Group, Item, Policy, Progress};
 
 /// Directories that are a single document or library to the user; never descended into.
@@ -51,7 +52,7 @@ const PACKAGE_EXTS: &[&str] = &[
 ];
 
 /// Top-level entries of an external volume that hold system or backup state (mirrors `guard.rs`).
-const VOLUME_RESERVED: &[&str] = &[
+pub(crate) const VOLUME_RESERVED: &[&str] = &[
     "System",
     "Library",
     "private",
@@ -76,7 +77,9 @@ const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "heic", "heif", "tiff", "tif
 const HEAD_BYTES: u64 = 64 * 1024;
 const READ_CHUNK: usize = 256 * 1024;
 /// Smallest allocation considered for similar images.
-const IMAGE_MIN_BYTES: u64 = 100_000;
+pub(crate) const IMAGE_MIN_BYTES: u64 = 100_000;
+/// Smallest allocation considered for duplicates.
+pub const DUP_MIN_BYTES: u64 = 100_000;
 const IMAGE_MAX_CANDIDATES: usize = 5000;
 /// Two images are "similar" when their dHashes differ in at most this many bits.
 const MAX_HAMMING: u32 = 6;
@@ -94,15 +97,15 @@ const NO_APP: &str = "Outros";
 
 /// A regular file found by a walk.
 #[derive(Debug, Clone)]
-struct Cand {
-    path: PathBuf,
+pub(crate) struct Cand {
+    pub(crate) path: PathBuf,
     /// Allocated bytes (what removal frees).
-    alloc: u64,
+    pub(crate) alloc: u64,
     /// Logical length; equal content implies equal length.
-    len: u64,
-    dev: u64,
-    ino: u64,
-    mtime: i64,
+    pub(crate) len: u64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mtime: i64,
 }
 
 fn ext_lower(path: &Path) -> Option<String> {
@@ -118,7 +121,7 @@ fn is_volume_root(root: &Path) -> bool {
 }
 
 /// Time Machine destinations are never touched (the guard refuses them too).
-fn is_backup_volume(root: &Path) -> bool {
+pub(crate) fn is_backup_volume(root: &Path) -> bool {
     ["Backups.backupdb", ".timemachine", ".com.apple.timemachine.donotpresent"]
         .iter()
         .any(|m| fs::symlink_metadata(root.join(m)).is_ok())
@@ -131,7 +134,12 @@ fn skip_top_level(name: &str, volume: bool) -> bool {
 
 /// Regular files under `root` that satisfy `accept`, with the `large.rs` rules: parallel, no symlinks, one device,
 /// no hidden entries, no packages, no top-level `Library`. Cancelled → whatever was found so far (callers check).
-fn walk_files(root: &Path, skip_top: bool, accept: &(dyn Fn(&Path, &Ent) -> bool + Sync), p: &Progress) -> Vec<Cand> {
+pub(crate) fn walk_files(
+    root: &Path,
+    skip_top: bool,
+    accept: &(dyn Fn(&Path, &Ent) -> bool + Sync),
+    p: &Progress,
+) -> Vec<Cand> {
     let Ok(md) = fs::metadata(root) else { return Vec::new() };
     let volume = is_volume_root(root);
     if volume && is_backup_volume(root) {
@@ -203,11 +211,13 @@ fn dedup_inodes(mut cands: Vec<Cand>) -> Vec<Cand> {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// BLAKE3 of the first `limit` bytes (or all of it). `None` when unreadable, vanished, swapped for a symlink or
-/// cancelled.
-fn hash_file(path: &Path, limit: Option<u64>, p: &Progress) -> Option<[u8; 32]> {
+/// another file (`expect` is the (device, inode) the scan saw), or cancelled.
+fn hash_file(path: &Path, limit: Option<u64>, expect: (u64, u64), p: &Progress) -> Option<[u8; 32]> {
     // O_NOFOLLOW: a path swapped for a symlink after the walk is refused; O_NONBLOCK: a swapped FIFO can't hang us.
     let mut f = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
-    if !f.metadata().ok()?.is_file() {
+    let md = f.metadata().ok()?;
+    // Checked on the open descriptor, so a file replaced after the scan is never hashed as the scanned one.
+    if !md.is_file() || (md.dev(), md.ino()) != expect {
         return None;
     }
     // One read buffer per thread: thousands of files are hashed, and a fresh zeroed buffer each time costs page
@@ -256,7 +266,7 @@ fn hashed(set: Vec<Cand>, limit: Option<u64>, p: &Progress) -> Vec<Vec<Cand>> {
     let tagged: Vec<([u8; 32], Cand)> = set
         .into_par_iter()
         .filter_map(|c| {
-            let h = hash_file(&c.path, limit, p)?;
+            let h = hash_file(&c.path, limit, (c.dev, c.ino), p)?;
             p.report(&c.path, c.alloc);
             Some((h, c))
         })
@@ -290,6 +300,13 @@ fn unselected_item(c: &Cand, note: Option<&str>) -> Item {
     item.selected = false;
     item.note = note.map(str::to_owned);
     item
+}
+
+/// [`unselected_item`] for a file the scan saw, or `None` when the path now names another file or is gone (the
+/// item's identity is read from the disk when it is built).
+fn scanned_item(c: &Cand, note: Option<&str>) -> Option<Item> {
+    let item = unselected_item(c, note);
+    (item.ident == Some((c.dev, c.ino))).then_some(item)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -334,14 +351,19 @@ fn duplicates_in(cands: Vec<Cand>, p: &Progress) -> Vec<Group> {
         let waste = |s: &Vec<Cand>| s[1..].iter().map(|c| c.alloc).sum::<u64>();
         waste(b).cmp(&waste(a)).then_with(|| a[0].path.cmp(&b[0].path))
     });
+    // A file replaced since the scan drops out; a set left with one file is no longer a set.
     sets.into_iter()
+        .filter_map(|set| {
+            let mut items: Vec<Item> = set.iter().filter_map(|c| scanned_item(c, None)).collect();
+            (items.len() > 1).then(|| {
+                items[0].note = Some(NOTE_KEEPER_DUP.to_owned());
+                items
+            })
+        })
         .enumerate()
-        .map(|(n, set)| {
-            let title = set[0].path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            let description = format!("{} cópias · {} cada", set.len(), fmt_size(set[0].alloc));
-            let items =
-                set.iter().enumerate().map(|(i, c)| unselected_item(c, (i == 0).then_some(NOTE_KEEPER_DUP))).collect();
-            Group { id: format!("dup-{}", n + 1), title, description, items }
+        .map(|(n, items)| {
+            let description = format!("{} cópias · {} cada", items.len(), fmt_size(items[0].size));
+            Group { id: format!("dup-{}", n + 1), title: items[0].name.clone(), description, items }
         })
         .collect()
 }
@@ -466,8 +488,7 @@ fn similar_in(cands: Vec<Cand>, p: &Progress) -> Vec<Group> {
     groups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1[0].0.path.cmp(&b.1[0].0.path)));
     groups
         .into_iter()
-        .enumerate()
-        .map(|(n, (_, mut members))| {
+        .filter_map(|(_, mut members)| {
             // Keeper: most pixels, then newest, then shortest path.
             members.sort_by(|a, b| {
                 b.1.cmp(&a.1)
@@ -475,14 +496,19 @@ fn similar_in(cands: Vec<Cand>, p: &Progress) -> Vec<Group> {
                     .then_with(|| a.0.path.as_os_str().len().cmp(&b.0.path.as_os_str().len()))
                     .then_with(|| a.0.path.cmp(&b.0.path))
             });
-            let title = members[0].0.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            let description = format!("{} imagens parecidas", members.len());
-            let items = members
-                .iter()
-                .enumerate()
-                .map(|(i, (c, _))| unselected_item(c, (i == 0).then_some(NOTE_KEEPER_SIMILAR)))
-                .collect();
-            Group { id: format!("sim-{}", n + 1), title, description, items }
+            // A file replaced since the scan drops out; a cluster left with one image is no longer a cluster.
+            let mut items: Vec<Item> = members.iter().filter_map(|(c, _)| scanned_item(c, None)).collect();
+            (items.len() > 1).then(|| {
+                items[0].note = Some(NOTE_KEEPER_SIMILAR.to_owned());
+                items
+            })
+        })
+        .enumerate()
+        .map(|(n, items)| Group {
+            id: format!("sim-{}", n + 1),
+            title: items[0].name.clone(),
+            description: format!("{} imagens parecidas", items.len()),
+            items,
         })
         .collect()
 }
@@ -706,6 +732,11 @@ pub fn downloads(home: &Path, p: &Progress) -> Vec<Group> {
         return Vec::new();
     }
     let files = walk_files(&dir, false, &|_, e| e.alloc > 0, p);
+    downloads_from(files, p)
+}
+
+/// The [`downloads`] groups of the files found under `~/Downloads`.
+fn downloads_from(files: Vec<Cand>, p: &Progress) -> Vec<Group> {
     if p.cancelled() {
         return Vec::new();
     }
@@ -718,17 +749,17 @@ pub fn downloads(home: &Path, p: &Progress) -> Vec<Group> {
     let total = |v: &Vec<Cand>| v.iter().map(|c| c.alloc).sum::<u64>();
     apps.sort_by(|a, b| total(&b.1).cmp(&total(&a.1)).then_with(|| a.0.cmp(&b.0)));
     apps.into_iter()
-        .enumerate()
-        .map(|(n, (app, mut v))| {
+        .filter_map(|(app, mut v)| {
             v.sort_by(|a, b| b.alloc.cmp(&a.alloc).then_with(|| a.path.cmp(&b.path)));
-            let count = v.len();
+            // A file replaced since the scan drops out.
+            let items: Vec<Item> = v.iter().filter_map(|c| scanned_item(c, None)).collect();
+            (!items.is_empty()).then_some((app, items))
+        })
+        .enumerate()
+        .map(|(n, (title, items))| {
+            let count = items.len();
             let description = format!("{count} {}", if count == 1 { "arquivo" } else { "arquivos" });
-            Group {
-                id: format!("dl-{}", n + 1),
-                title: app,
-                description,
-                items: v.iter().map(|c| unselected_item(c, None)).collect(),
-            }
+            Group { id: format!("dl-{}", n + 1), title, description, items }
         })
         .collect()
 }
@@ -774,6 +805,55 @@ pub fn volumes_in(home: &Path, volumes_dir: &Path) -> Vec<(String, PathBuf, u64,
 /// (the guard would refuse them).
 pub fn large_old(root: &Path, min_bytes: u64, p: &Progress) -> Vec<Group> {
     volume_user_files(root, large::scan_large(root, min_bytes, p))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Categories from the Disk Map tree
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Whether the categories may be worked out from `tree`: it was walked with a scope and its root is still there.
+fn tree_ready(tree: &LensTree) -> bool {
+    tree.has_categories() && fs::metadata(tree.root_path()).is_ok_and(|m| m.is_dir())
+}
+
+/// [`large_old`] from the files the Disk Map walk kept. The walk keeps files from [`CANDIDATE_MIN_BYTES`] up, so
+/// `min_bytes` is never taken below it.
+pub fn large_old_in_tree(tree: &LensTree, min_bytes: u64, p: &Progress) -> Vec<Group> {
+    if !tree_ready(tree) {
+        return Vec::new();
+    }
+    let min = min_bytes.max(CANDIDATE_MIN_BYTES);
+    let items: Vec<Item> = tree.candidates(|f| f.alloc >= min).iter().filter_map(|c| scanned_item(c, None)).collect();
+    if p.cancelled() {
+        return Vec::new();
+    }
+    volume_user_files(tree.root_path(), large::group_items(items))
+}
+
+/// [`duplicates`] from the files the Disk Map walk kept. Hashing reads the files; nothing is walked.
+pub fn duplicates_in_tree(tree: &LensTree, min_bytes: u64, p: &Progress) -> Vec<Group> {
+    if !tree_ready(tree) {
+        return Vec::new();
+    }
+    let min = min_bytes.max(CANDIDATE_MIN_BYTES);
+    duplicates_in(tree.candidates(|f| f.alloc >= min), p)
+}
+
+/// [`similar_images`] from the files the Disk Map walk kept.
+pub fn similar_images_in_tree(tree: &LensTree, p: &Progress) -> Vec<Group> {
+    if !tree_ready(tree) {
+        return Vec::new();
+    }
+    // Filtered on the name before any path is built: most records are not images.
+    similar_in(tree.candidates(|f| f.alloc > IMAGE_MIN_BYTES && is_image_path(Path::new(&*f.name))), p)
+}
+
+/// [`downloads`] from the files the Disk Map walk kept in `~/Downloads` (home scope only).
+pub fn downloads_in_tree(tree: &LensTree, p: &Progress) -> Vec<Group> {
+    if !tree_ready(tree) {
+        return Vec::new();
+    }
+    downloads_from(tree.candidates(|f| f.downloads && f.alloc > 0), p)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -939,6 +1019,162 @@ mod tests {
         assert!(index().is_none(), "released after the last step");
         // Without a recent listing each step walks on its own.
         assert_eq!(paths(&duplicates_indexed(&home, 100_000, &p)), paths(&duplicates(&home, 100_000, &p)));
+    }
+
+    // ---- categories from the Disk Map tree ----
+
+    fn home_tree(home: &Path) -> LensTree {
+        use crate::lens::{Scope, build_scan};
+        build_scan(home, &Progress::silent(), 500_000_000, Some(Scope { home: true, volume: false }))
+    }
+
+    fn id_paths(g: &[Group]) -> Vec<(String, Vec<PathBuf>)> {
+        g.iter().map(|g| (g.id.clone(), g.items.iter().map(|i| i.path.clone()).collect())).collect()
+    }
+
+    /// Files shared by the equivalence tests: copies, hidden and Library lookalikes, a package, a hard link.
+    fn tree_fixture(home: &Path) {
+        let data = pattern(7, 300_000);
+        write_bytes(&home.join("Documents/a.bin"), &data);
+        write_bytes(&home.join("Downloads/a copy.bin"), &data);
+        write_bytes(&home.join("Other/a3.bin"), &data);
+        write_bytes(&home.join(".hidden/a4.bin"), &data);
+        write_bytes(&home.join("Library/a5.bin"), &data);
+        write_bytes(&home.join("Foo.app/Contents/a6.bin"), &data);
+        write_bytes(&home.join("Sub/Library/a7.bin"), &data);
+        fs::hard_link(home.join("Documents/a.bin"), home.join("Documents/a link.bin")).unwrap();
+        write_bytes(&home.join("Movies/big.mov"), &vec![3u8; 12_000_000]);
+        write_bytes(&home.join("Movies/big2.mov"), &vec![4u8; 11_000_000]);
+        write_bytes(&home.join("Documents/pack.zip"), &vec![5u8; 10_500_000]);
+        write_bytes(&home.join("Documents/small.txt"), &[1u8; 1000]);
+        write_bytes(&home.join("Library/huge.mov"), &vec![6u8; 12_000_000]);
+        write_bytes(&home.join(".hidden/huge.mov"), &vec![8u8; 12_000_000]);
+    }
+
+    #[test]
+    fn tree_categories_match_the_walking_ones() {
+        let (_t, home) = fake_home();
+        tree_fixture(&home);
+        let tree = home_tree(&home);
+        let p = Progress::silent();
+        let large = large_old_in_tree(&tree, 10_000_000, &p);
+        assert_eq!(id_paths(&large), id_paths(&large_old(&home, 10_000_000, &p)));
+        assert_eq!(large.iter().map(|g| g.items.len()).sum::<usize>(), 3);
+        assert_guard_ok(&home, &large);
+        let dups = duplicates_in_tree(&tree, 100_000, &p);
+        let walked = duplicates(&home, 100_000, &p);
+        assert_eq!(id_paths(&dups), id_paths(&walked));
+        assert!(!dups.is_empty());
+        assert_guard_ok(&home, &dups);
+        assert!(dups.iter().all(|g| g.items.iter().filter(|i| i.note.is_some()).count() == 1));
+        // Below the walk's floor the answer is the floor's, never a partial one.
+        assert_eq!(id_paths(&duplicates_in_tree(&tree, 1, &p)), id_paths(&dups));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tree_similar_images_match_the_walking_ones() {
+        let (_t, home) = fake_home();
+        write_bmp(&home.join("Pictures/a_big.bmp"), 640, 480, scene_a);
+        write_bmp(&home.join("Pictures/a_small.bmp"), 480, 360, scene_a);
+        write_bmp(&home.join("Pictures/b.bmp"), 640, 480, scene_b);
+        write_bmp(&home.join(".hidden/a_hidden.bmp"), 640, 480, scene_a);
+        write_bmp(&home.join("Library/a_lib.bmp"), 640, 480, scene_a);
+        fs::copy(home.join("Pictures/a_big.bmp"), home.join("Pictures/a_big_copy.bmp")).unwrap();
+        write_bytes(&home.join("Pictures/notes.txt"), &pattern(1, 200_000));
+        let tree = home_tree(&home);
+        let p = Progress::silent();
+        let sim = similar_images_in_tree(&tree, &p);
+        assert_eq!(id_paths(&sim), id_paths(&similar_images(&home, &p)));
+        assert_eq!(sim.len(), 1);
+        assert_eq!(sim[0].items[0].name, "a_big.bmp");
+        assert_guard_ok(&home, &sim);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tree_downloads_match_the_walking_ones() {
+        let (_t, home) = fake_home();
+        let d = home.join("Downloads");
+        write_bytes(&d.join("a.zip"), &pattern(1, 50_000));
+        write_bytes(&d.join("sub/b.dmg"), &pattern(2, 90_000));
+        write_bytes(&d.join("c.pdf"), &pattern(3, 20_000));
+        write_bytes(&d.join("d.txt"), &pattern(4, 10_000));
+        write_bytes(&d.join("big.bin"), &pattern(5, 400_000));
+        write_bytes(&d.join(".hidden"), &pattern(5, 10_000));
+        write_bytes(&d.join("Foo.app/x"), &pattern(5, 10_000));
+        write_bytes(&d.join("Library/l.bin"), &pattern(6, 10_000));
+        write_bytes(&home.join("Documents/outside.zip"), &pattern(6, 10_000));
+        set_quarantine(&d.join("a.zip"), "0083;5f3e1a2b;Google Chrome;ABC");
+        set_quarantine(&d.join("sub/b.dmg"), "0083;5f3e1a2b;Google Chrome;DEF");
+        set_quarantine(&d.join("c.pdf"), "0081;5f3e1a2b;Slack;GHI");
+        let tree = home_tree(&home);
+        let p = Progress::silent();
+        let groups = downloads_in_tree(&tree, &p);
+        assert_eq!(id_paths(&groups), id_paths(&downloads(&home, &p)));
+        assert_eq!(groups.iter().map(|g| g.title.as_str()).collect::<Vec<_>>(), ["Outros", "Google Chrome", "Slack"]);
+        assert_guard_ok(&home, &groups);
+        // No Downloads, a symlinked one, or a root without categories: nothing.
+        let (_t2, home2) = fake_home();
+        write_bytes(&home2.join("Documents/x.bin"), &pattern(1, 200_000));
+        assert!(downloads_in_tree(&home_tree(&home2), &p).is_empty());
+        std::os::unix::fs::symlink(&d, home2.join("Downloads")).unwrap();
+        assert!(downloads_in_tree(&home_tree(&home2), &p).is_empty());
+        let none = crate::lens::build_scan(&home, &p, 1, None);
+        assert!(downloads_in_tree(&none, &p).is_empty());
+    }
+
+    #[test]
+    fn tree_categories_refuse_a_missing_root_a_missing_scope_and_cancel() {
+        let (_t, home) = fake_home();
+        tree_fixture(&home);
+        let p = Progress::silent();
+        let none = crate::lens::build_scan(&home, &p, 1, None);
+        assert!(large_old_in_tree(&none, 10_000_000, &p).is_empty());
+        assert!(duplicates_in_tree(&none, 100_000, &p).is_empty());
+        assert!(similar_images_in_tree(&none, &p).is_empty());
+        let tree = home_tree(&home);
+        let cancelled = Progress::new(Arc::new(AtomicBool::new(true)), |_, _| {});
+        assert!(duplicates_in_tree(&tree, 100_000, &cancelled).is_empty());
+        assert!(large_old_in_tree(&tree, 10_000_000, &cancelled).is_empty());
+        assert!(similar_images_in_tree(&tree, &cancelled).is_empty());
+        assert!(downloads_in_tree(&tree, &cancelled).is_empty());
+        fs::remove_dir_all(&home).unwrap();
+        assert!(duplicates_in_tree(&tree, 100_000, &p).is_empty());
+        assert!(large_old_in_tree(&tree, 10_000_000, &p).is_empty());
+    }
+
+    /// A file replaced after the scan (same name, same content, new inode) is not the file that was scanned.
+    #[test]
+    fn a_file_replaced_after_the_scan_is_dropped() {
+        let (_t, home) = fake_home();
+        let data = pattern(9, 300_000);
+        write_bytes(&home.join("a/x.bin"), &data);
+        write_bytes(&home.join("b/x.bin"), &data);
+        write_bytes(&home.join("c/other.bin"), &pattern(2, 200_000));
+        let tree = home_tree(&home);
+        let p = Progress::silent();
+        assert_eq!(duplicates_in_tree(&tree, 100_000, &p).len(), 1);
+        // The new file exists before the old one goes, so it cannot reuse the inode.
+        write_bytes(&home.join("b/new.tmp"), &data);
+        fs::rename(home.join("b/new.tmp"), home.join("b/x.bin")).unwrap();
+        assert!(duplicates_in_tree(&tree, 100_000, &p).is_empty(), "one copy left of the scanned set");
+        let paths: Vec<PathBuf> =
+            large_old_in_tree(&tree, 100_000, &p).iter().flat_map(|g| g.items.iter().map(|i| i.path.clone())).collect();
+        assert!(!paths.contains(&home.join("b/x.bin")), "{paths:?}");
+        assert!(paths.contains(&home.join("a/x.bin")) && paths.contains(&home.join("c/other.bin")));
+    }
+
+    #[test]
+    fn hashing_refuses_another_inode() {
+        let (_t, home) = fake_home();
+        write_bytes(&home.join("f.bin"), &pattern(1, 10_000));
+        let md = fs::metadata(home.join("f.bin")).unwrap();
+        let p = Progress::silent();
+        let ident = (md.dev(), md.ino());
+        assert!(hash_file(&home.join("f.bin"), None, ident, &p).is_some());
+        assert!(hash_file(&home.join("f.bin"), None, (ident.0, ident.1 + 1), &p).is_none());
+        assert!(hash_file(&home.join("f.bin"), None, (ident.0 + 1, ident.1), &p).is_none());
     }
 
     #[test]

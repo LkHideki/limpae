@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use limpa_core::clutter;
+use limpa_core::clutter::{self, DUP_MIN_BYTES};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -15,8 +15,6 @@ use crate::dto::ScanResult;
 use crate::registry::{ERR_UNKNOWN_ITEM, TASK_DUPLICATES, Task};
 use crate::state::lock;
 
-/// Minimum allocated size for the duplicates scan.
-const DUP_MIN_BYTES: u64 = 100_000;
 const THUMB_PX: u32 = 160;
 const ERR_LOCATION: &str = "Local desconhecido. Atualize a lista de locais.";
 

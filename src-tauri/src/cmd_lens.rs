@@ -7,21 +7,21 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use limpa_core::cloud;
 use limpa_core::lens::{self, Kind, LensTree, Node};
 use limpa_core::running::app_icon_png;
 use limpa_core::{Group, Guard, Item, Policy, Progress};
+use limpa_core::{cloud, clutter};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::dto::{OutcomeDto, ProgressEvent, RemoveResult, ScanResult};
-use crate::registry::{TASK_ICLOUD, TASK_LENS};
+use crate::registry::{TASK_DUPLICATES, TASK_ICLOUD, TASK_LENS, Task};
 use crate::state::{AppState, lock};
 
 type Shared = Arc<AppState>;
@@ -30,6 +30,9 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const ERR_CANCELLED: &str = "Varredura cancelada.";
 const ERR_NO_ROOT: &str = "Local não encontrado. Atualize a lista.";
 const ERR_NO_TREE: &str = "Nenhum mapa disponível. Analise o espaço de novo.";
+const ERR_STALE: &str = "O disco mudou desde a análise. Analise de novo.";
+const ERR_NO_CATEGORIES: &str = "Este local não tem categorias de arquivos.";
+const ERR_ROOT_GONE: &str = "O local escolhido não está mais disponível.";
 const ERR_NO_NODE: &str = "Item desconhecido. Analise o espaço de novo.";
 const ERR_EMPTY_ROOT: &str = "Não foi possível ler este local.";
 const ERR_NOTHING_REMOVABLE: &str = "Nenhum dos itens selecionados pode ser removido.";
@@ -48,6 +51,8 @@ pub struct RootDto {
     pub is_volume: bool,
     pub total: u64,
     pub used: u64,
+    /// The Files categories can be worked out for this location (not a Time Machine disk or a boot-device alias).
+    pub categories: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +86,8 @@ pub struct LensScanDto {
     pub tree_bytes: usize,
     pub volume_total: u64,
     pub volume_used: u64,
+    /// The scan kept what the Files categories need.
+    pub categories: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,6 +136,25 @@ fn review_items(tree: &LensTree, guard: &Guard, ids: &[u32]) -> Vec<Item> {
 
 fn current_tree(st: &AppState) -> Result<Arc<LensTree>, String> {
     lock(&st.lens).tree.clone().ok_or_else(|| ERR_NO_TREE.to_string())
+}
+
+/// The stored tree when the Files categories may be worked out from it: it has candidates, nothing was removed,
+/// evicted or restored since its scan started, and its root is still a directory.
+fn category_tree(st: &AppState) -> Result<Arc<LensTree>, String> {
+    let (tree, scanned_at) = {
+        let lens = lock(&st.lens);
+        (lens.tree.clone().ok_or(ERR_NO_TREE)?, lens.disk_gen)
+    };
+    if scanned_at != st.disk_gen.load(Ordering::SeqCst) {
+        return Err(ERR_STALE.into());
+    }
+    if !tree.has_categories() {
+        return Err(ERR_NO_CATEGORIES.into());
+    }
+    if !std::fs::metadata(tree.root_path()).is_ok_and(|m| m.is_dir()) {
+        return Err(ERR_ROOT_GONE.into());
+    }
+    Ok(tree)
 }
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
@@ -194,6 +220,7 @@ pub async fn lens_roots(state: State<'_, Shared>) -> Result<Vec<RootDto>, String
                 is_volume: r.is_volume,
                 total: r.total,
                 used: r.used,
+                categories: lens::scope_for(r).is_some(),
             })
             .collect();
         lock(&st.lens).roots = roots;
@@ -208,9 +235,11 @@ pub async fn lens_scan(app: AppHandle, state: State<'_, Shared>, root: usize) ->
         let root = lock(&st.lens).roots.get(root).cloned().ok_or(ERR_NO_ROOT)?;
         // Free the previous map first: two big trees must not coexist.
         lock(&st.lens).tree = None;
+        // Read before walking: anything removed from now on makes this tree stale.
+        let scanned_at = st.disk_gen.load(Ordering::SeqCst);
         // The distribution's threshold is the user's large-file size, the same one Files uses.
         let large = crate::commands::large_min_bytes(u64::from(lock(&st.settings).large_file_mb));
-        let tree = lens::build_measured(&root.path, p, large);
+        let tree = lens::build_scan(&root.path, p, large, lens::scope_for(&root));
         if p.cancelled() {
             return Err(ERR_CANCELLED.into());
         }
@@ -221,9 +250,60 @@ pub async fn lens_scan(app: AppHandle, state: State<'_, Shared>, root: usize) ->
             tree_bytes: tree.heap_bytes(),
             volume_total: root.total,
             volume_used: root.used,
+            categories: tree.has_categories(),
         };
-        lock(&st.lens).tree = Some(Arc::new(tree));
+        let mut lens = lock(&st.lens);
+        lens.tree = Some(Arc::new(tree));
+        lens.disk_gen = scanned_at;
         Ok(dto)
+    })
+    .await
+}
+
+/// Large and old files of the scanned location, from the stored tree (no new walk). Registered under the same task
+/// as the old Files scan, so removal, the guards and the mtime re-check are unchanged.
+#[tauri::command]
+pub async fn lens_large(app: AppHandle, state: State<'_, Shared>, min_mb: u64) -> Result<ScanResult, String> {
+    // Decimal megabytes, matching `scan_large`.
+    let min_bytes = crate::commands::large_min_bytes(min_mb);
+    crate::commands::run_scan(app, &state, "large", move |st, p| {
+        let tree = category_tree(st)?;
+        let groups = clutter::large_old_in_tree(&tree, min_bytes, p);
+        crate::commands::store(st, Task::Other("large_at"), groups, p)
+    })
+    .await
+}
+
+/// Sets of identical files, from the stored tree; the registry still keeps one copy of every set.
+#[tauri::command]
+pub async fn lens_duplicates(app: AppHandle, state: State<'_, Shared>) -> Result<ScanResult, String> {
+    crate::commands::run_scan(app, &state, "duplicates", |st, p| {
+        let tree = category_tree(st)?;
+        let groups = clutter::duplicates_in_tree(&tree, clutter::DUP_MIN_BYTES, p);
+        crate::commands::store(st, TASK_DUPLICATES, groups, p)
+    })
+    .await
+}
+
+/// Similar images, from the stored tree.
+#[tauri::command]
+pub async fn lens_similar(app: AppHandle, state: State<'_, Shared>) -> Result<ScanResult, String> {
+    crate::commands::run_scan(app, &state, "similar", |st, p| {
+        let tree = category_tree(st)?;
+        let groups = clutter::similar_images_in_tree(&tree, p);
+        crate::commands::store(st, Task::Other("similar"), groups, p)
+    })
+    .await
+}
+
+/// `~/Downloads` by source app, from the stored tree; empty unless the tree is the home folder's.
+#[tauri::command]
+pub async fn lens_downloads(app: AppHandle, state: State<'_, Shared>) -> Result<ScanResult, String> {
+    crate::commands::run_scan(app, &state, "downloads", |st, p| {
+        let tree = category_tree(st)?;
+        let groups =
+            if tree.scope().is_some_and(|s| s.home) { clutter::downloads_in_tree(&tree, p) } else { Vec::new() };
+        crate::commands::store(st, Task::Other("downloads"), groups, p)
     })
     .await
 }
@@ -405,6 +485,9 @@ pub async fn cloud_evict(state: State<'_, Shared>, ids: Vec<u64>) -> Result<Remo
                 }
             }
         }
+        if !done.is_empty() {
+            st.disk_changed();
+        }
         lock(&st.registry).forget(&done);
         by_id.extend(resolved.rejected.into_iter().map(|(id, why)| (id, OutcomeDto::failed(id, why))));
         let mut seen = HashSet::new();
@@ -540,6 +623,85 @@ mod tests {
         // The cloud eviction refuses lens ids, and `remove` refuses cloud ids.
         assert_eq!(lock(&st.registry).resolve_task(TASK_ICLOUD, &ids).items.len(), 0);
         assert!(current_tree(&st).is_err());
+    }
+
+    /// A state whose stored tree was scanned from `f.home` with `scope`, at the current disk generation.
+    fn state_with_tree(f: &Fx, scope: Option<lens::Scope>) -> AppState {
+        let st = AppState::with_home(f.home.clone());
+        let scanned_at = st.disk_gen.load(Ordering::SeqCst);
+        let tree = lens::build_scan(&f.home, &Progress::silent(), 1, scope);
+        let mut lens = lock(&st.lens);
+        lens.tree = Some(Arc::new(tree));
+        lens.disk_gen = scanned_at;
+        drop(lens);
+        st
+    }
+
+    const HOME_SCOPE: Option<lens::Scope> = Some(lens::Scope { home: true, volume: false });
+
+    #[test]
+    fn categories_need_a_fresh_tree_with_a_scope() {
+        let f = fixture();
+        let st = AppState::with_home(f.home.clone());
+        assert_eq!(category_tree(&st).err().as_deref(), Some(ERR_NO_TREE));
+
+        let st = state_with_tree(&f, HOME_SCOPE);
+        assert!(category_tree(&st).is_ok());
+        // Same tree, a change to the disk since its scan: refused until a new scan.
+        st.disk_changed();
+        assert_eq!(category_tree(&st).err().as_deref(), Some(ERR_STALE));
+        // The map itself stays usable.
+        assert!(current_tree(&st).is_ok());
+
+        let st = state_with_tree(&f, None);
+        assert_eq!(category_tree(&st).err().as_deref(), Some(ERR_NO_CATEGORIES));
+
+        let st = state_with_tree(&f, HOME_SCOPE);
+        fs::remove_dir_all(&f.home).unwrap();
+        assert_eq!(category_tree(&st).err().as_deref(), Some(ERR_ROOT_GONE));
+    }
+
+    #[test]
+    fn a_new_scan_generation_is_the_one_read_before_the_walk() {
+        let f = fixture();
+        let st = state_with_tree(&f, HOME_SCOPE);
+        // A removal that finishes while a later scan walks: the scan read the generation first, so it is stale.
+        let started = st.disk_gen.load(Ordering::SeqCst);
+        st.disk_changed();
+        lock(&st.lens).disk_gen = started;
+        assert_eq!(category_tree(&st).err().as_deref(), Some(ERR_STALE));
+    }
+
+    #[test]
+    fn a_removal_makes_the_stored_tree_stale() {
+        let f = fixture();
+        let st = state_with_tree(&f, HOME_SCOPE);
+        let junk = f.home.join("Library/Caches/junk.bin");
+        write(&junk, 10);
+        let root = f.home.join("Library/Caches");
+        let item = Item::new(junk.clone(), 10, Policy::DeleteJunk { root });
+        // Nothing removed: still fresh.
+        crate::commands::run_removal_with(&st, &[], limpa_core::remove::RemoveOptions::default());
+        assert!(category_tree(&st).is_ok());
+        let out = crate::commands::run_removal_with(&st, &[(1, item)], limpa_core::remove::RemoveOptions::default());
+        assert!(out[&1].ok, "{:?}", out[&1].error);
+        assert!(!junk.exists());
+        assert_eq!(category_tree(&st).err().as_deref(), Some(ERR_STALE));
+    }
+
+    #[test]
+    fn root_dto_flags_locations_without_categories() {
+        let v = serde_json::to_value(RootDto {
+            index: 0,
+            name: "h".into(),
+            path: "/h".into(),
+            is_volume: false,
+            total: 2,
+            used: 1,
+            categories: true,
+        })
+        .unwrap();
+        assert_eq!(v["categories"], true);
     }
 
     #[test]

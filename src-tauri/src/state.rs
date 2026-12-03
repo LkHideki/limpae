@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use limpa_core::Guard;
@@ -17,6 +17,8 @@ use crate::registry::Registry;
 pub struct LensState {
     pub roots: Vec<Root>,
     pub tree: Option<Arc<LensTree>>,
+    /// `AppState::disk_gen` when the tree's scan started. The categories refuse a tree whose generation is behind.
+    pub disk_gen: u64,
 }
 
 pub struct AppState {
@@ -34,6 +36,9 @@ pub struct AppState {
     pub settings: Mutex<Settings>,
     pub settings_path: PathBuf,
     pub lens: Mutex<LensState>,
+    /// Counts removals, evictions and undos that changed files after the app started. The Disk Map tree remembers
+    /// the value it was scanned under, so a tree older than a change can no longer offer files for removal.
+    pub disk_gen: AtomicU64,
 }
 
 impl AppState {
@@ -60,7 +65,13 @@ impl AppState {
             icons: Mutex::default(),
             active: Mutex::default(),
             lens: Mutex::default(),
+            disk_gen: AtomicU64::new(0),
         }
+    }
+
+    /// Records that files were removed, evicted or restored, which makes the stored Disk Map tree stale.
+    pub fn disk_changed(&self) {
+        self.disk_gen.fetch_add(1, Ordering::SeqCst);
     }
 }
 

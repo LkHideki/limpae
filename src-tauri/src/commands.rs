@@ -290,6 +290,7 @@ pub(crate) fn run_removal_with(st: &AppState, items: &[(u64, Item)], opts: Remov
     }
     if !done.is_empty() {
         limpa_core::clutter::invalidate_index();
+        st.disk_changed();
     }
     lock(&st.registry).forget(&done);
     by_id
@@ -657,5 +658,12 @@ pub async fn trash_history(state: State<'_, Shared>) -> Result<Vec<Batch>, Strin
 #[tauri::command]
 pub async fn restore_trashed(state: State<'_, Shared>, batches: Vec<String>) -> Result<Vec<RestoreOutcome>, String> {
     let st = Arc::clone(state.inner());
-    blocking(move || Ok(st.journal.restore(&batches, &st.log))).await
+    blocking(move || {
+        let outcomes = st.journal.restore(&batches, &st.log);
+        if outcomes.iter().any(|o| o.ok) {
+            st.disk_changed();
+        }
+        Ok(outcomes)
+    })
+    .await
 }

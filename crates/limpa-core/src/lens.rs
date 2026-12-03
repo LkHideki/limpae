@@ -9,7 +9,7 @@
 //! sorted by size (descending), so [`LensTree::children`] is a slice lookup. Paths are never stored, only names;
 //! a path is rebuilt by walking up the parents.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirEntry, Metadata};
 use std::os::unix::ffi::OsStrExt;
@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rayon::prelude::*;
 use serde::Serialize;
 
+use crate::clutter::{self, Cand, VOLUME_RESERVED};
 use crate::disk::disk_info;
 use crate::fsenum::{self, Ent, Kind as FsKind};
 use crate::model::Progress;
@@ -30,6 +31,11 @@ use crate::sizestats::{Distribution, Histogram};
 
 /// Files whose allocated size is below this are folded into the directory's "small files" node (1 MB, decimal).
 pub const SMALL_FILE_BYTES: u64 = 1_000_000;
+
+/// The walk keeps a compact record for every eligible file of at least this size (100 KB, decimal): the smallest
+/// size any Files category looks at (duplicates and similar images). Large and old uses at least
+/// `LARGE_FILE_MB_MIN` MB, so it is always covered. Files in `~/Downloads` are also kept below it (see [`Zone`]).
+pub const CANDIDATE_MIN_BYTES: u64 = 100_000;
 
 /// Directories that are a single document or library to the user; leaves in the tree.
 const PACKAGE_EXTS: &[&str] = &[
@@ -88,6 +94,45 @@ struct Data {
     kind: Kind,
 }
 
+/// A regular file the walk kept for the Files categories (see [`CANDIDATE_MIN_BYTES`]). The path is the directory
+/// node's path plus `name`; nothing else about the file is stored.
+pub(crate) struct FileRec {
+    /// Node id of the containing directory.
+    pub(crate) dir: u32,
+    pub(crate) name: Box<OsStr>,
+    pub(crate) alloc: u64,
+    pub(crate) len: u64,
+    pub(crate) ino: u64,
+    pub(crate) mtime: i64,
+    /// Inside `~/Downloads` (home scope only).
+    pub(crate) downloads: bool,
+}
+
+/// The Files categories rules relative to the scanned root: what the walk may record. Not every root has them
+/// (see [`scope_for`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    /// The home folder: top-level `Library` is skipped and `Downloads` is flagged.
+    pub home: bool,
+    /// An external volume: its reserved top-level folders are skipped.
+    pub volume: bool,
+}
+
+/// The Files categories scope of `root`; `None` for a Time Machine disk or a volume on the boot device (the same
+/// places `clutter::volumes_in` leaves out), where no file may be offered for removal.
+pub fn scope_for(root: &Root) -> Option<Scope> {
+    if root.is_volume {
+        if clutter::is_backup_volume(&root.path) {
+            return None;
+        }
+        let dev = fs::metadata(&root.path).ok()?.dev();
+        if fs::metadata("/").ok().map(|m| m.dev()) == Some(dev) {
+            return None;
+        }
+    }
+    Some(Scope { home: !root.is_volume, volume: root.is_volume })
+}
+
 /// Read-only view of one tree node. `path` is for display; use [`LensTree::path_of`] to act on a node.
 #[derive(Debug, Clone, Serialize)]
 pub struct Node {
@@ -108,6 +153,10 @@ pub struct LensTree {
     /// Sizes of every regular file the walk saw (measured before small files are folded), so it lives and dies
     /// with the tree.
     distribution: Distribution,
+    /// Candidate files for the Files categories, grouped by directory in ascending directory id.
+    files: Vec<FileRec>,
+    /// The rules `files` was collected under; `None` when the root has no categories.
+    scope: Option<Scope>,
 }
 
 impl LensTree {
@@ -130,9 +179,50 @@ impl LensTree {
         &self.distribution
     }
 
-    /// Bytes held by the tree: the arena plus the name buffers.
+    /// Whether the Files categories can be worked out from this tree.
+    pub fn has_categories(&self) -> bool {
+        self.scope.is_some() && !self.nodes.is_empty()
+    }
+
+    /// The rules the walk recorded candidates under.
+    pub fn scope(&self) -> Option<Scope> {
+        self.scope
+    }
+
+    /// Files kept for the categories.
+    pub fn candidate_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Bytes held by the tree: the arena, the candidate records and the name buffers.
     pub fn heap_bytes(&self) -> usize {
-        self.nodes.capacity() * size_of::<Data>() + self.nodes.iter().map(|n| n.name.len()).sum::<usize>()
+        self.nodes.capacity() * size_of::<Data>()
+            + self.nodes.iter().map(|n| n.name.len()).sum::<usize>()
+            + self.files.capacity() * size_of::<FileRec>()
+            + self.files.iter().map(|f| f.name.len()).sum::<usize>()
+    }
+
+    /// The kept files accepted by `keep`, with their paths rebuilt. Records of one directory are contiguous, so the
+    /// directory path is built once per directory.
+    pub(crate) fn candidates(&self, keep: impl Fn(&FileRec) -> bool) -> Vec<Cand> {
+        let mut out = Vec::new();
+        let mut cached: Option<(u32, PathBuf)> = None;
+        for f in self.files.iter().filter(|f| keep(f)) {
+            if cached.as_ref().is_none_or(|(d, _)| *d != f.dir) {
+                let Some(dir) = self.path_of(f.dir) else { continue };
+                cached = Some((f.dir, dir));
+            }
+            let Some((_, dir)) = &cached else { continue };
+            out.push(Cand {
+                path: dir.join(&*f.name),
+                alloc: f.alloc,
+                len: f.len,
+                dev: self.dev,
+                ino: f.ino,
+                mtime: f.mtime,
+            });
+        }
+        out
     }
 
     fn display_name(&self, d: &Data, id: u32) -> String {
@@ -303,6 +393,25 @@ struct Built {
     children: Vec<Built>,
 }
 
+struct RawFile {
+    name: Box<OsStr>,
+    alloc: u64,
+    len: u64,
+    ino: u64,
+    mtime: i64,
+    downloads: bool,
+}
+
+/// Which Files rules apply to an entry, inherited from its parent directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Zone {
+    /// Hidden, top-level `Library`, a reserved volume folder, a package or outside the scope: nothing recorded.
+    Off,
+    Files,
+    /// `~/Downloads` and below: small files are recorded too.
+    Downloads,
+}
+
 struct Ctx<'a> {
     dev: u64,
     small_below: u64,
@@ -311,12 +420,33 @@ struct Ctx<'a> {
     found: AtomicU64,
     hist: &'a Histogram,
     p: &'a Progress,
+    scope: Option<Scope>,
+    /// Candidate files, each with the inode of its directory. They are kept outside `Built` on purpose: a `Built`
+    /// exists for every directory and big file until the flatten (a million on a large home), so even an empty
+    /// per-directory field would cost tens of megabytes. A directory's inode is unique on the one device walked.
+    files: Mutex<Vec<(u64, RawFile)>>,
 }
 
 impl Ctx<'_> {
     /// True the first time a multiply-linked file is met (always true for single links).
     fn first_link(&self, e: &Ent) -> bool {
         e.nlink <= 1 || self.seen.lock().unwrap_or_else(|p| p.into_inner()).insert((self.dev, e.ino))
+    }
+
+    /// Zone of the entry `name` inside a directory of zone `zone`; `top` for the direct children of the root.
+    fn child_zone(&self, zone: Zone, name: &OsStr, kind: FsKind, top: bool) -> Zone {
+        let bytes = name.as_bytes();
+        if bytes.first() == Some(&b'.') {
+            return Zone::Off;
+        }
+        let Some(scope) = self.scope.filter(|_| top) else { return zone };
+        if bytes == b"Library" || (scope.volume && VOLUME_RESERVED.iter().any(|r| r.as_bytes() == bytes)) {
+            Zone::Off
+        } else if scope.home && kind == FsKind::Dir && bytes == b"Downloads" {
+            Zone::Downloads
+        } else {
+            zone
+        }
     }
 }
 
@@ -327,28 +457,54 @@ pub fn build(root: &Path, p: &Progress) -> LensTree {
 
 /// Like [`build`], with the user's large-file size (bytes) as the distribution's threshold.
 pub fn build_measured(root: &Path, p: &Progress, large_bytes: u64) -> LensTree {
-    build_full(root, p, SMALL_FILE_BYTES, large_bytes)
+    build_full(root, p, SMALL_FILE_BYTES, large_bytes, Some(HOME_SCOPE))
 }
 
 pub fn build_with(root: &Path, p: &Progress, small_below: u64) -> LensTree {
-    build_full(root, p, small_below, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000)
+    build_full(root, p, small_below, u64::from(LARGE_FILE_MB_DEFAULT) * 1_000_000, Some(HOME_SCOPE))
 }
 
-fn build_full(root: &Path, p: &Progress, small_below: u64, large_bytes: u64) -> LensTree {
+/// Like [`build_measured`], also keeping the candidate files of the Files categories under `scope` (`None`: none).
+pub fn build_scan(root: &Path, p: &Progress, large_bytes: u64, scope: Option<Scope>) -> LensTree {
+    build_full(root, p, SMALL_FILE_BYTES, large_bytes, scope)
+}
+
+/// What the plain builders record under: the rules of a folder that is neither home nor volume (no `Downloads`).
+const HOME_SCOPE: Scope = Scope { home: false, volume: false };
+
+fn build_full(root: &Path, p: &Progress, small_below: u64, large_bytes: u64, scope: Option<Scope>) -> LensTree {
     let hist = Histogram::new(large_bytes);
     let md = fs::symlink_metadata(root).ok().filter(Metadata::is_dir);
     let dev = md.as_ref().map_or(0, MetadataExt::dev);
     let built = md.and_then(|md| {
-        let ctx = Ctx { dev, small_below, seen: Mutex::new(HashSet::new()), found: AtomicU64::new(0), hist: &hist, p };
-        walk_dir(root, md.ino(), own_bytes(&md), &ctx)
+        let ctx = Ctx {
+            dev,
+            small_below,
+            seen: Mutex::new(HashSet::new()),
+            found: AtomicU64::new(0),
+            hist: &hist,
+            p,
+            scope,
+            files: Mutex::new(Vec::new()),
+        };
+        let zone = if scope.is_some() { Zone::Files } else { Zone::Off };
+        let built = walk_dir(root, md.ino(), own_bytes(&md), zone, true, &ctx)?;
+        Some(flatten(built, root, ctx.files.into_inner().unwrap_or_else(|p| p.into_inner())))
     });
-    let nodes = built.map_or_else(Vec::new, |b| flatten(b, root));
-    LensTree { nodes, root_path: root.to_path_buf(), dev, distribution: hist.summary() }
+    let (nodes, mut files) = built.unwrap_or_default();
+    // A cancelled walk is partial: it offers no candidates.
+    let scope = if p.cancelled() {
+        files = Vec::new();
+        None
+    } else {
+        scope
+    };
+    LensTree { nodes, root_path: root.to_path_buf(), dev, distribution: hist.summary(), files, scope }
 }
 
 /// A directory node. `ino` and `own` are what the parent's listing reported, kept when the directory cannot be
 /// listed; `None` when it is on another device (a mount point the listing did not flag).
-fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
+fn walk_dir(path: &Path, ino: u64, own: u64, zone: Zone, top: bool, ctx: &Ctx) -> Option<Built> {
     let mut b = Built { name: OsString::new(), size: own, ino, kind: Kind::Dir, items: 0, children: Vec::new() };
     if ctx.p.cancelled() {
         return Some(b);
@@ -363,12 +519,33 @@ fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
     let (mut small_n, mut small_bytes, mut found) = (0u32, 0u64, 0u64);
     let mut subdirs = Vec::new();
     let mut batch = ctx.hist.batch();
+    let mut files: Vec<RawFile> = Vec::new();
     for e in &dir.entries {
+        let child_zone = ctx.child_zone(zone, dir.name(e), e.kind, top);
         match e.kind {
             FsKind::Dir if e.mount_point => {}
-            FsKind::Dir => subdirs.push(e),
-            _ if !ctx.first_link(e) => {}
+            FsKind::Dir => subdirs.push((e, child_zone)),
             kind => {
+                // Recorded before the hard-link check: a link first met where nothing is recorded (a hidden
+                // folder) must not hide a link that is eligible. Duplicates dedup inodes later; Large lists every
+                // link, as its own walk did.
+                if child_zone != Zone::Off
+                    && kind == FsKind::File
+                    && e.flags & fsenum::SF_DATALESS == 0
+                    && (e.alloc >= CANDIDATE_MIN_BYTES || (child_zone == Zone::Downloads && e.alloc > 0))
+                {
+                    files.push(RawFile {
+                        name: dir.name(e).into(),
+                        alloc: e.alloc,
+                        len: e.len,
+                        ino: e.ino,
+                        mtime: e.mtime,
+                        downloads: child_zone == Zone::Downloads,
+                    });
+                }
+                if !ctx.first_link(e) {
+                    continue;
+                }
                 found += e.alloc;
                 // Logical and allocated size of every regular file, before small ones are folded. A dataless
                 // iCloud placeholder holds no data on this disk and is not a file of this size.
@@ -395,14 +572,17 @@ fn walk_dir(path: &Path, ino: u64, own: u64, ctx: &Ctx) -> Option<Built> {
         }
     }
     drop(batch);
+    if !files.is_empty() {
+        ctx.files.lock().unwrap_or_else(|p| p.into_inner()).extend(files.into_iter().map(|f| (ino, f)));
+    }
     ctx.found.fetch_add(found, Ordering::Relaxed);
-    let sub = |e: &&Ent| -> Option<Built> {
+    let sub = |&(e, zone): &(&Ent, Zone)| -> Option<Built> {
         let child = path.join(dir.name(e));
         let mut n = if is_package(&child) {
             let (size, items) = measure(&child, e.alloc, ctx)?;
             Built { name: OsString::new(), size, ino: e.ino, kind: Kind::Package, items, children: Vec::new() }
         } else {
-            walk_dir(&child, e.ino, e.alloc, ctx)?
+            walk_dir(&child, e.ino, e.alloc, zone, false, ctx)?
         };
         n.name = dir.name(e).to_os_string();
         Some(n)
@@ -473,8 +653,13 @@ fn is_package(path: &Path) -> bool {
     })
 }
 
-/// Breadth-first flatten: children of a node get consecutive ids, largest first.
-fn flatten(root: Built, root_path: &Path) -> Vec<Data> {
+/// Breadth-first flatten: children of a node get consecutive ids, largest first. The candidate files move into one
+/// vector, in ascending directory id (directories are queued in id order).
+fn flatten(root: Built, root_path: &Path, raw: Vec<(u64, RawFile)>) -> (Vec<Data>, Vec<FileRec>) {
+    let mut by_dir: HashMap<u64, Vec<RawFile>> = HashMap::new();
+    for (ino, f) in raw {
+        by_dir.entry(ino).or_default().push(f);
+    }
     let mut nodes = vec![Data {
         name: root_path.file_name().unwrap_or(OsStr::new("/")).into(),
         parent: NO_PARENT,
@@ -485,13 +670,25 @@ fn flatten(root: Built, root_path: &Path) -> Vec<Data> {
         ino: root.ino,
         kind: Kind::Dir,
     }];
-    let mut queue: VecDeque<(u32, Vec<Built>)> = VecDeque::new();
-    queue.push_back((0, root.children));
-    while let Some((parent, mut kids)) = queue.pop_front() {
+    let mut files: Vec<FileRec> = Vec::new();
+    let mut queue: VecDeque<(u32, Vec<Built>, Vec<RawFile>)> = VecDeque::new();
+    queue.push_back((0, root.children, by_dir.remove(&root.ino).unwrap_or_default()));
+    while let Some((parent, mut kids, raw)) = queue.pop_front() {
+        files.extend(raw.into_iter().map(|f| FileRec {
+            dir: parent,
+            name: f.name,
+            alloc: f.alloc,
+            len: f.len,
+            ino: f.ino,
+            mtime: f.mtime,
+            downloads: f.downloads,
+        }));
         kids.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.as_bytes().cmp(b.name.as_bytes())));
         let first = nodes.len() as u32;
-        nodes[parent as usize].first_child = first;
-        nodes[parent as usize].n_children = kids.len() as u32;
+        if !kids.is_empty() {
+            nodes[parent as usize].first_child = first;
+            nodes[parent as usize].n_children = kids.len() as u32;
+        }
         for (i, k) in kids.into_iter().enumerate() {
             nodes.push(Data {
                 name: k.name.into_boxed_os_str(),
@@ -503,13 +700,15 @@ fn flatten(root: Built, root_path: &Path) -> Vec<Data> {
                 ino: k.ino,
                 kind: k.kind,
             });
-            if !k.children.is_empty() {
-                queue.push_back((first + i as u32, k.children));
+            let own = if k.kind == Kind::Dir { by_dir.remove(&k.ino).unwrap_or_default() } else { Vec::new() };
+            if !k.children.is_empty() || !own.is_empty() {
+                queue.push_back((first + i as u32, k.children, own));
             }
         }
     }
     nodes.shrink_to_fit();
-    nodes
+    files.shrink_to_fit();
+    (nodes, files)
 }
 
 #[cfg(test)]
@@ -753,6 +952,159 @@ mod tests {
         assert_eq!(group_digits(7), "7");
         assert_eq!(group_digits(1234), "1.234");
         assert_eq!(group_digits(1_234_567), "1.234.567");
+    }
+
+    // ---- candidates for the Files categories ----
+
+    use std::collections::BTreeSet;
+
+    const BIG: usize = 150_000;
+
+    fn cand_paths(t: &LensTree) -> BTreeSet<PathBuf> {
+        t.candidates(|_| true).into_iter().map(|c| c.path).collect()
+    }
+
+    fn candidate_fixture(root: &Path) {
+        write(&root.join("a/big.bin"), BIG);
+        write(&root.join("a/small.txt"), 50_000);
+        write(&root.join(".hidden/big.bin"), BIG);
+        write(&root.join("a/.h.bin"), BIG);
+        write(&root.join("Library/big.bin"), BIG);
+        write(&root.join("x/Library/big.bin"), BIG);
+        write(&root.join("Foo.app/Contents/big.bin"), BIG);
+        write(&root.join("Downloads/tiny.txt"), 10);
+        write(&root.join("Downloads/.h"), 10);
+        write(&root.join("Downloads/sub/mid.bin"), BIG);
+        // One link under a hidden folder, one under `a`: the visible one must be kept whichever is met first.
+        write(&root.join(".hidden/link.bin"), BIG);
+        fs::hard_link(root.join(".hidden/link.bin"), root.join("a/link.bin")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/big.bin"), root.join("a/sym")).unwrap();
+    }
+
+    #[test]
+    fn candidate_size_floor_is_the_smallest_any_category_uses() {
+        assert_eq!(CANDIDATE_MIN_BYTES, clutter::DUP_MIN_BYTES.min(clutter::IMAGE_MIN_BYTES));
+        assert!(CANDIDATE_MIN_BYTES <= u64::from(crate::settings::LARGE_FILE_MB_MIN) * 1_000_000);
+    }
+
+    #[test]
+    fn candidates_follow_the_files_walk_rules() {
+        let (_t, root) = tmp();
+        candidate_fixture(&root);
+        let p = Progress::silent();
+        let walked: BTreeSet<PathBuf> = clutter::walk_files(&root, true, &|_, e| e.alloc >= CANDIDATE_MIN_BYTES, &p)
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert!(walked.contains(&root.join("a/big.bin")) && walked.contains(&root.join("a/link.bin")));
+
+        // A plain folder: exactly what the Files walk finds, nothing flagged as downloads.
+        let plain = build_scan(&root, &p, 1, Some(Scope { home: false, volume: false }));
+        assert_eq!(cand_paths(&plain), walked);
+        assert!(plain.files.iter().all(|f| !f.downloads));
+        assert!(plain.has_categories());
+
+        // The home: the same plus every non-empty file of `Downloads`, flagged.
+        let home = build_scan(&root, &p, 1, Some(Scope { home: true, volume: false }));
+        let mut want = walked.clone();
+        want.insert(root.join("Downloads/tiny.txt"));
+        assert_eq!(cand_paths(&home), want);
+        let flagged: BTreeSet<PathBuf> = home.candidates(|f| f.downloads).into_iter().map(|c| c.path).collect();
+        let expect: BTreeSet<PathBuf> =
+            ["Downloads/tiny.txt", "Downloads/sub/mid.bin"].iter().map(|r| root.join(r)).collect();
+        assert_eq!(flagged, expect);
+        assert_eq!(home.candidate_count(), want.len());
+
+        // Not recorded, yet part of the map (the sizes are unchanged by the records).
+        for gone in [".hidden", "Library", "Foo.app"] {
+            assert!(find(&home, 0, gone).size > 0, "{gone} is in the map");
+        }
+        for hidden in [
+            ".hidden/big.bin",
+            "a/.h.bin",
+            "Library/big.bin",
+            "Foo.app/Contents/big.bin",
+            "a/small.txt",
+            "Downloads/.h",
+            "a/sym",
+        ] {
+            assert!(!want.contains(&root.join(hidden)), "{hidden}");
+        }
+        assert!(want.contains(&root.join("x/Library/big.bin")), "only the top-level Library is skipped");
+        assert_eq!(home.size(0), Some(alloc_size(&root, &AtomicBool::new(false))));
+        // Identity is kept for the removal checks.
+        for c in home.candidates(|_| true) {
+            let md = fs::symlink_metadata(&c.path).unwrap();
+            assert_eq!((c.dev, c.ino, c.len), (md.dev(), md.ino(), md.len()), "{:?}", c.path);
+        }
+    }
+
+    #[test]
+    fn a_link_in_a_hidden_folder_does_not_hide_the_visible_one() {
+        // Repeated: the walk visits siblings in parallel, so either link may be met first.
+        for _ in 0..20 {
+            let (_t, root) = tmp();
+            write(&root.join(".hidden/link.bin"), BIG);
+            fs::hard_link(root.join(".hidden/link.bin"), root.join("a-link.bin")).unwrap();
+            let t = build_scan(&root, &Progress::silent(), 1, Some(Scope { home: true, volume: false }));
+            assert_eq!(cand_paths(&t), BTreeSet::from([root.join("a-link.bin")]));
+            assert_eq!(t.size(0), Some(alloc_size(&root, &AtomicBool::new(false))), "still counted once");
+        }
+    }
+
+    #[test]
+    fn volume_scope_skips_reserved_top_level_folders_only() {
+        let (_t, root) = tmp();
+        for f in ["Users/x.bin", ".Trashes/x.bin", "Library/y.bin", "System/z.bin", "a/Users/x.bin", "keep.bin"] {
+            write(&root.join(f), BIG);
+        }
+        let t = build_scan(&root, &Progress::silent(), 1, Some(Scope { home: false, volume: true }));
+        assert_eq!(cand_paths(&t), BTreeSet::from([root.join("a/Users/x.bin"), root.join("keep.bin")]));
+        assert!(t.files.iter().all(|f| !f.downloads));
+        // On a volume a top-level `Downloads` is an ordinary folder.
+        write(&root.join("Downloads/t.txt"), 10);
+        let t = build_scan(&root, &Progress::silent(), 1, Some(Scope { home: false, volume: true }));
+        assert!(!cand_paths(&t).contains(&root.join("Downloads/t.txt")));
+    }
+
+    #[test]
+    fn scope_follows_the_root_kind() {
+        let (_t, root) = tmp();
+        let home = Root { name: "h".into(), path: root.clone(), is_volume: false, total: 0, used: 0 };
+        assert_eq!(scope_for(&home), Some(Scope { home: true, volume: false }));
+        let mut vol = Root { is_volume: true, ..home.clone() };
+        write(&root.join("Backups.backupdb/x"), 10);
+        assert_eq!(scope_for(&vol), None, "Time Machine disk");
+        vol.path = root.join("missing");
+        assert_eq!(scope_for(&vol), None, "unreadable volume");
+    }
+
+    #[test]
+    fn no_scope_or_a_cancelled_walk_keeps_no_candidates() {
+        let (_t, root) = tmp();
+        candidate_fixture(&root);
+        let none = build_scan(&root, &Progress::silent(), 1, None);
+        assert_eq!((none.candidate_count(), none.has_categories()), (0, false));
+        assert_eq!(none.size(0), tree(&root).size(0), "the map itself is the same");
+        let cancelled = Progress::new(Arc::new(AtomicBool::new(true)), |_, _| {});
+        let t = build_scan(&root, &cancelled, 1, Some(Scope { home: true, volume: false }));
+        assert_eq!((t.candidate_count(), t.has_categories()), (0, false));
+    }
+
+    #[test]
+    fn heap_bytes_counts_the_candidate_records() {
+        let (_t, root) = tmp();
+        candidate_fixture(&root);
+        let p = Progress::silent();
+        let without = build_scan(&root, &p, 1, None);
+        let with = build_scan(&root, &p, 1, Some(Scope { home: true, volume: false }));
+        assert!(with.candidate_count() > 0);
+        assert!(
+            with.heap_bytes() >= without.heap_bytes() + with.candidate_count() * size_of::<FileRec>(),
+            "{} vs {}",
+            with.heap_bytes(),
+            without.heap_bytes()
+        );
     }
 
     /// Manual benchmark on the real home: `cargo test -p limpa-core --release real_home -- --ignored --nocapture`.
