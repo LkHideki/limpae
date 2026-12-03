@@ -39,7 +39,7 @@ const parseAmount = (txt) => {
 
 // Preset chips plus "Other…", which opens a field for any size from 10 MB to 100 GB (MB or GB). A valid value is saved
 // as typed (Enter or leaving the field); an invalid one is flagged and never replaces the last valid size.
-function sizeChooser() {
+export function sizeChooser({ onCommit = null } = {}) {
   let cur = largeMb();
   const isPreset = (v) => OPTIONS.some((o) => o.value === v);
   const wrap = h('div', { class: 'fl-size' });
@@ -66,13 +66,13 @@ function sizeChooser() {
     hint.classList.toggle('bad', !ok && (final || field.value !== ''));
     hint.textContent = hintText();
     if (!ok) { if (final && field.value === '') showValue(); return; }
-    if (mb !== cur) { cur = mb; saveLargeMb(mb); }
+    if (mb !== cur) { cur = mb; saveLargeMb(mb); if (onCommit) onCommit(mb); }
     paint();
   }
   field.addEventListener('input', () => commit(false));
   field.addEventListener('change', () => commit(true));
   field.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); commit(true); field.select(); } });
-  const btns = OPTIONS.map((o) => h('button', { class: 'chip', type: 'button', onClick: () => { custom.hidden = true; if (o.value !== cur) { cur = o.value; saveLargeMb(cur); } paint(); } }, o.label));
+  const btns = OPTIONS.map((o) => h('button', { class: 'chip', type: 'button', onClick: () => { custom.hidden = true; if (o.value !== cur) { cur = o.value; saveLargeMb(cur); if (onCommit) onCommit(cur); } paint(); } }, o.label));
   const other = h('button', { class: 'chip', type: 'button', 'aria-expanded': 'false', onClick: () => {
     custom.hidden = false; other.setAttribute('aria-expanded', 'true');
     showValue(); hint.textContent = hintText(); paint(); field.focus(); field.select();
@@ -169,6 +169,8 @@ const S = {
   optimize: undefined,  // macOS "Optimize Mac Storage": undefined = not asked yet, null = unknown, else boolean
   cat: 'large', view: 'kind', open: new Set(), limits: new Map(), thumbs: new Map(),
   q: '', sort: 'size', show: 'all',
+  run: null,            // Disk Map page: { scanId, why: 'cancelled' | 'stale' } when the analysis of that scan did not finish
+  removed: false,       // something was removed or evicted since the results were worked out
 };
 
 const catLabel = (c) => t(c.label); // i18n-dynamic
@@ -245,12 +247,65 @@ function largeSections(result, view) {
   return out.filter((sec) => sec.items.length);
 }
 
+// The overview under a results title: headline, "review all" and one tile per category. Shared by the standalone
+// module and the Disk Map page; `rescan` redoes the analysis, `open(cat)` goes to the manager.
+function resultsBody(ctx, r, { open, rescan }) {
+  const dup = reclaim(r.dups), sim = reclaim(r.sim);
+  const dlTop = r.dl && r.dl.groups[0];
+  const total = countOf('large') + dup.n + sim.n + countOf('dl') + countOf('icloud');
+  const failed = r.failed || new Set();
+  const allFailed = failed.size > 0 && failed.size >= (r.steps || 0);
+  const tiles = [
+    {
+      cat: 'dups', ic: 'copy', n: dup.n, label: t('Duplicados'),
+      title: tn(dup.n, '{n} duplicado', '{n} duplicados'),
+      sub: t('Libere {size} removendo cópias idênticas.', { size: fmtBytes(dup.bytes) }), empty: t('Nenhuma cópia idêntica encontrada.'),
+    },
+    {
+      cat: 'sim', ic: 'image', n: sim.n, label: t('Imagens parecidas'),
+      title: tn(sim.n, '{n} imagem parecida', '{n} imagens parecidas'),
+      sub: t('{size} em fotos quase idênticas.', { size: fmtBytes(sim.bytes) }), empty: t('Nenhuma imagem parecida encontrada.'),
+    },
+    {
+      cat: 'dl', ic: 'download', n: r.dl ? countOf('dl') : 0, label: t('Downloads'),
+      title: dlTop ? (dlTop.title === 'Outros' ? t('{size} em outros downloads', { size: fmtBytes(dlTop.total) }) : t('{size} de downloads do {app}', { size: fmtBytes(dlTop.total), app: dlTop.title })) : t('Downloads'), // i18n-ignore (compares with the backend label)
+      sub: dlTop ? (r.dl.groups.length > 1 ? t('{files} · e mais {sources}', { files: plural(dlTop.items.length, 'arquivo', 'arquivos'), sources: plural(r.dl.groups.length - 1, 'origem', 'origens') }) : plural(dlTop.items.length, 'arquivo', 'arquivos')) : '',
+      empty: r.dl ? t('A pasta Downloads está vazia.') : t('Os Downloads são analisados só na pasta pessoal.'),
+    },
+    {
+      cat: 'large', ic: 'folder', n: countOf('large'), label: t('Arquivos grandes e antigos'),
+      title: t('{size} em arquivos grandes e antigos', { size: fmtBytes(r.large.total) }),
+      sub: t('{files} acima de {size}.', { files: plural(countOf('large'), 'arquivo', 'arquivos'), size: fmtBytes(r.minMb * 1e6) }), empty: t('Nenhum arquivo acima de {size}.', { size: fmtBytes(r.minMb * 1e6) }),
+    },
+    {
+      cat: 'icloud', ic: 'cloud', n: countOf('icloud'), label: t('Baixados do iCloud'),
+      title: r.icloud ? t('{size} baixados do iCloud', { size: fmtBytes(r.icloud.total) }) : t('Baixados do iCloud'),
+      sub: r.icloud ? t('{files} neste Mac. Continuam no iCloud.', { files: plural(countOf('icloud'), 'arquivo', 'arquivos') }) : '',
+      empty: !r.icloud ? t('O iCloud Drive é analisado só na pasta pessoal.')
+        : r.icloud.needsFda ? t('O macOS protege o iCloud Drive. Conceda Acesso Total ao Disco para listar os arquivos baixados.')
+          : t('Nenhum arquivo grande do iCloud Drive baixado neste Mac.'),
+    },
+  ];
+  return [
+    h('h2', { class: 'fl-title' }, allFailed ? t('Não foi possível analisar.') : total ? t('Você tem {files} para revisar.', { files: plural(total, 'arquivo', 'arquivos') }) : t('Nada para revisar por aqui.')),
+    h('p', { class: 'sub fl-sub' }, allFailed ? t('Tente de novo em instantes.') : total ? t('Revise cada categoria. Nada é selecionado nem removido sem a sua escolha.') : t('Tente outro local ou um tamanho mínimo menor.')),
+    allFailed ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: rescan }, t('Analisar de novo')) : null,
+    total ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: () => open(CATS.find((c) => countOf(c.id))?.id || 'large') }, t('Revisar todos os arquivos')) : null,
+    h('div', { class: 'fl-tiles', dataset: { n: tiles.length } }, tiles.map((tile) => h('div', { class: 'fl-tile' + (tile.n ? '' : ' none') + (failed.has(tile.cat) ? ' failed' : ''), dataset: { cat: tile.cat } },
+      h('span', { class: 'fl-tile-ic' }, fi(tile.ic, 26)),
+      h('div', { class: 'fl-tile-t' }, tile.n ? tile.title : tile.label),
+      h('div', { class: 'fl-tile-s' }, tile.n ? tile.sub : failed.has(tile.cat) ? t('Não foi possível analisar esta categoria.') : tile.empty),
+      tile.n ? h('button', { class: 'btn sm', type: 'button', dataset: { fk: 'tile:' + tile.cat }, onClick: () => open(tile.cat) }, t('Revisar'))
+        : failed.has(tile.cat) && !allFailed ? h('button', { class: 'btn sm', type: 'button', onClick: rescan }, t('Analisar de novo'))
+          : tile.cat === 'icloud' && r.icloud && r.icloud.needsFda ? h('button', { class: 'btn sm', type: 'button', onClick: () => openSettings().then(ctx.refreshDisk) }, t('Abrir Ajustes')) : null))),
+  ];
+}
+
 export function enter(ctx) {
   const F = store.files;
   let st = null, cancelled = false;
-  const listeners = [];
-  const teardown = () => { listeners.splice(0).forEach((f) => f()); };
-  ctx.onCleanup(teardown);
+  // Results worked out for the Disk Map page belong to that page (they carry its scan id): this module starts clean.
+  if (S.res && S.res.embedded) { resetCats(); F.phase = 'idle'; }
 
   // Sweep hands over the Downloads duplicates ("review" phase): opens the manager with only that category, with nothing
   // checked. "Back" returns to Sweep.
@@ -272,13 +327,28 @@ export function enter(ctx) {
 
   function render() { return keepPhaseFocus(ctx.root, paintScreen); }
 
+  const rv = reviewer(ctx, {
+    render,
+    stage: () => { ensureStage(); return st; },
+    freshStage: () => { st = null; ensureStage(); return st; },
+    dropStage: () => { st = null; },
+    back: () => {
+      if (S.res.fromSmart && cameFromSweep) { F.phase = 'idle'; ctx.nav('smart'); return; }
+      F.phase = S.res.full ? 'results' : 'idle';
+      render();
+    },
+    more: () => { F.phase = S.res.full ? 'results' : 'review'; render(); },
+    finish: () => { S.res = null; F.phase = 'idle'; render(); },
+  });
+  ctx.onCleanup(rv.teardown);
+
   function paintScreen() {
-    teardown();
+    rv.teardown();
     ctx.onBack(null);
-    if (F.phase === 'review' && S.res) return renderManager();
+    if (F.phase === 'review' && S.res) return rv.renderManager();
     if (F.phase === 'results' && S.res && S.res.full) return renderResults();
     ensureStage();
-    if (F.phase === 'done') return renderDone();
+    if (F.phase === 'done') return rv.renderDone();
     return renderIdle();
   }
 
@@ -373,64 +443,30 @@ export function enter(ctx) {
     ctx.reserveDock(false);
     ctx.setDock(null);
     const r = S.res;
-    const dup = reclaim(r.dups), sim = reclaim(r.sim);
-    const dlTop = r.dl && r.dl.groups[0];
-    const total = countOf('large') + dup.n + sim.n + countOf('dl') + countOf('icloud');
-    const failed = r.failed || new Set();
-    const allFailed = failed.size > 0 && failed.size >= (r.steps || 0);
-    const tiles = [
-      {
-        cat: 'dups', ic: 'copy', n: dup.n, label: t('Duplicados'),
-        title: tn(dup.n, '{n} duplicado', '{n} duplicados'),
-        sub: t('Libere {size} removendo cópias idênticas.', { size: fmtBytes(dup.bytes) }), empty: t('Nenhuma cópia idêntica encontrada.'),
-      },
-      {
-        cat: 'sim', ic: 'image', n: sim.n, label: t('Imagens parecidas'),
-        title: tn(sim.n, '{n} imagem parecida', '{n} imagens parecidas'),
-        sub: t('{size} em fotos quase idênticas.', { size: fmtBytes(sim.bytes) }), empty: t('Nenhuma imagem parecida encontrada.'),
-      },
-      {
-        cat: 'dl', ic: 'download', n: r.dl ? countOf('dl') : 0, label: t('Downloads'),
-        title: dlTop ? (dlTop.title === 'Outros' ? t('{size} em outros downloads', { size: fmtBytes(dlTop.total) }) : t('{size} de downloads do {app}', { size: fmtBytes(dlTop.total), app: dlTop.title })) : t('Downloads'), // i18n-ignore (compares with the backend label)
-        sub: dlTop ? (r.dl.groups.length > 1 ? t('{files} · e mais {sources}', { files: plural(dlTop.items.length, 'arquivo', 'arquivos'), sources: plural(r.dl.groups.length - 1, 'origem', 'origens') }) : plural(dlTop.items.length, 'arquivo', 'arquivos')) : '',
-        empty: r.dl ? t('A pasta Downloads está vazia.') : t('Os Downloads são analisados só na pasta pessoal.'),
-      },
-      {
-        cat: 'large', ic: 'folder', n: countOf('large'), label: t('Arquivos grandes e antigos'),
-        title: t('{size} em arquivos grandes e antigos', { size: fmtBytes(r.large.total) }),
-        sub: t('{files} acima de {size}.', { files: plural(countOf('large'), 'arquivo', 'arquivos'), size: fmtBytes(r.minMb * 1e6) }), empty: t('Nenhum arquivo acima de {size}.', { size: fmtBytes(r.minMb * 1e6) }),
-      },
-      {
-        cat: 'icloud', ic: 'cloud', n: countOf('icloud'), label: t('Baixados do iCloud'),
-        title: r.icloud ? t('{size} baixados do iCloud', { size: fmtBytes(r.icloud.total) }) : t('Baixados do iCloud'),
-        sub: r.icloud ? t('{files} neste Mac. Continuam no iCloud.', { files: plural(countOf('icloud'), 'arquivo', 'arquivos') }) : '',
-        empty: !r.icloud ? t('O iCloud Drive é analisado só na pasta pessoal.')
-          : r.icloud.needsFda ? t('O macOS protege o iCloud Drive. Conceda Acesso Total ao Disco para listar os arquivos baixados.')
-            : t('Nenhum arquivo grande do iCloud Drive baixado neste Mac.'),
-      },
-    ];
     const el = h('section', { class: 'fl-results enter', dataset: { mod: 'files' }, 'aria-label': t('Resultados') },
       h('div', { class: 'fl-bar' }, h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (await confirmRestart('files')) { F.phase = 'idle'; render(); } } }, icon('back', 15), t('Recomeçar')),
         h('span', { class: 'fl-where-tag' }, locLabel(r.locName))),
-      h('h2', { class: 'fl-title' }, allFailed ? t('Não foi possível analisar.') : total ? t('Você tem {files} para revisar.', { files: plural(total, 'arquivo', 'arquivos') }) : t('Nada para revisar por aqui.')),
-      h('p', { class: 'sub fl-sub' }, allFailed ? t('Tente de novo em instantes.') : total ? t('Revise cada categoria. Nada é selecionado nem removido sem a sua escolha.') : t('Tente outro local ou um tamanho mínimo menor.')),
-      allFailed ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: scan }, t('Analisar de novo')) : null,
-      total ? h('button', { class: 'btn primary fl-all', type: 'button', onClick: () => open(CATS.find((c) => countOf(c.id))?.id || 'large') }, t('Revisar todos os arquivos')) : null,
-      h('div', { class: 'fl-tiles', dataset: { n: tiles.length } }, tiles.map((tile) => h('div', { class: 'fl-tile' + (tile.n ? '' : ' none') + (failed.has(tile.cat) ? ' failed' : ''), dataset: { cat: tile.cat } },
-        h('span', { class: 'fl-tile-ic' }, fi(tile.ic, 26)),
-        h('div', { class: 'fl-tile-t' }, tile.n ? tile.title : tile.label),
-        h('div', { class: 'fl-tile-s' }, tile.n ? tile.sub : failed.has(tile.cat) ? t('Não foi possível analisar esta categoria.') : tile.empty),
-        tile.n ? h('button', { class: 'btn sm', type: 'button', onClick: () => open(tile.cat) }, t('Revisar'))
-          : failed.has(tile.cat) && !allFailed ? h('button', { class: 'btn sm', type: 'button', onClick: scan }, t('Analisar de novo'))
-            : tile.cat === 'icloud' && r.icloud && r.icloud.needsFda ? h('button', { class: 'btn sm', type: 'button', onClick: () => openSettings().then(ctx.refreshDisk) }, t('Abrir Ajustes')) : null))));
+      resultsBody(ctx, r, { open: rv.open, rescan: scan }));
     mount(ctx.root, el);
   }
 
-  function open(cat) { if (cat === 'icloud') S.optimize = undefined; S.cat = cat; F.phase = 'review'; render(); }
+  render();
+}
+
+// Manager, removal and done screen, shared by the standalone module and the Disk Map page. `env` supplies what differs:
+// render() repaints the screen, stage()/freshStage()/dropStage() manage the orb screen, and back()/more()/finish() are
+// the exits (Back, "Review more items", "Done").
+function reviewer(ctx, env) {
+  const F = store.files;
+  const listeners = [];
+  const teardown = () => { listeners.splice(0).forEach((f) => f()); };
+
+  function open(cat) { if (cat === 'icloud') S.optimize = undefined; S.cat = cat; F.phase = 'review'; env.render(); }
 
   // ---------- Manager ----------
   // Removes ids from all categories (after removing or ignoring); a set of copies with a single item ceases to exist.
   function prune(okIds) {
+    if (okIds.size) S.removed = true; // the Disk Map tree no longer matches the disk
     for (const c of CATS) {
       const r = resOf(c.id);
       if (!r) continue;
@@ -447,7 +483,7 @@ export function enter(ctx) {
   }
 
   function renderManager() {
-    st = null;
+    env.dropStage();
     ctx.reserveDock(false);
     ctx.setDock(null);
     const avail = CATS.filter((c) => resOf(c.id));
@@ -694,11 +730,7 @@ export function enter(ctx) {
       listEl.scrollTop = keep;
     }
 
-    const back = () => {
-      if (S.res.fromSmart && cameFromSweep) { F.phase = 'idle'; ctx.nav('smart'); return; }
-      F.phase = S.res.full ? 'results' : 'idle';
-      render();
-    };
+    const back = () => env.back();
     const search = h('label', { class: 'search' }, icon('search', 16),
       h('input', { type: 'search', placeholder: t('Buscar'), 'aria-label': t('Buscar arquivos'), value: S.q, spellcheck: 'false', onInput: (e) => { S.q = e.target.value; renderList(); } }));
     const sortSeg = segmented([{ value: 'size', label: t('Tamanho') }, { value: 'name', label: t('Nome') }], S.sort, (v) => { S.sort = v; renderList(); }, t('Ordenar por'));
@@ -735,7 +767,8 @@ export function enter(ctx) {
     const permanent = ok === 'permanent';
     F.phase = 'moving';
     ctx.setBusy(true);
-    st = null; ensureStage(); st.busy(true);
+    const st = env.freshStage();
+    st.busy(true);
     const prog = h('p', { class: 'sub' }, t('{done} de {total}', { done: fmtNum(0), total: fmtNum(picked.length) }));
     st.show(h('h1', { class: 'h1' }, permanent ? t('Apagando…') : t('Movendo para o Lixo…')), prog);
     const sd = stopDock(ctx, 'files');
@@ -766,7 +799,7 @@ export function enter(ctx) {
     ctx.setBusy(false);
     ctx.refreshDisk();
     if (!ctx.alive) return;
-    render();
+    env.render();
     if (real.length) failuresSheet(real);
   }
 
@@ -785,7 +818,8 @@ export function enter(ctx) {
     if (!ok) return;
     F.phase = 'moving';
     ctx.setBusy(true);
-    st = null; ensureStage(); st.busy(true);
+    const st = env.freshStage();
+    st.busy(true);
     const line = h('p', { class: 'sub' }, t('{done} de {total}', { done: fmtNum(0), total: fmtNum(picked.length) }));
     st.show(h('h1', { class: 'h1' }, t('Removendo do Mac…')), line);
     ctx.setDock(null); // the backend cannot interrupt between batches: no button that looks like Stop
@@ -811,11 +845,12 @@ export function enter(ctx) {
     ctx.setBusy(false);
     ctx.refreshDisk();
     if (!ctx.alive) return;
-    render();
+    env.render();
     if (failures.length) failuresSheet(failures);
   }
 
   function renderDone() {
+    const st = env.stage();
     const left = CATS.some((c) => countOf(c.id));
     const cap = F.evicted ? t('liberados neste Mac') : F.permanent ? t('apagados definitivamente') : t('movidos para o Lixo');
     st.show(h('div', { class: 'big' }, bytesParts(F.moved).value, h('small', null, bytesParts(F.moved).unit)), h('div', { class: 'big-cap' }, cap),
@@ -827,11 +862,198 @@ export function enter(ctx) {
       ]),
       h('div', { class: 'row-actions' },
         h('button', { class: 'btn', type: 'button', onClick: () => api.revealLog().catch(() => {}) }, icon('log', 15), t('Ver log')),
-        left ? h('button', { class: 'btn', type: 'button', onClick: () => { F.phase = S.res.full ? 'results' : 'review'; render(); } }, t('Revisar mais itens')) : null,
-        h('button', { class: 'btn primary', type: 'button', onClick: () => { S.res = null; F.phase = 'idle'; render(); } }, t('Concluir'))));
+        left ? h('button', { class: 'btn', type: 'button', onClick: () => env.more() }, t('Revisar mais itens')) : null,
+        h('button', { class: 'btn primary', type: 'button', onClick: () => env.finish() }, t('Concluir'))));
     st.succeeded(F.moved > 0); // celebrated only when something was actually handled
     ctx.setDock(null);
   }
 
+  return { open, renderManager, renderDone, teardown };
+}
+
+// ============================================================================================================
+// The Disk Map page (lens.js) shows these categories as one of its views. The analysis runs on the tree the page's
+// scan left in the backend (lens_large / lens_duplicates / lens_similar / lens_downloads): no second walk.
+// ============================================================================================================
+const STALE_MSG = 'O disco mudou desde a análise. Analise de novo.'; // i18n-ignore (matches the backend text; translated on display)
+const isStale = (e) => !!e && (e.message === STALE_MSG || e.message === tr(STALE_MSG));
+
+// A new Disk Map scan (or a dropped map) starts the categories over.
+export function resetCats() {
+  S.res = null; S.run = null; S.removed = false;
+  S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
+  S.optimize = undefined; S.q = ''; S.show = 'all';
+}
+// Something was removed from the categories since the scan: the page's map no longer matches the disk.
+export const treeChanged = () => S.removed;
+// Makes `catsScreen` open the manager on this category.
+export function openCat(cat) { if (cat === 'icloud') S.optimize = undefined; S.cat = cat; store.files.phase = 'review'; }
+
+// The overview (progress, then the category tiles) inside `host`. Starts the analysis the first time it is shown for
+// `scanId`; after a Stop or a stale tree it waits for the user. `onRun(true|false)` tells the page when it is busy.
+export function catsPane(ctx, { host, scanId, home, locName, onOpen, onRescan, onRun = () => {} }) {
+  let inflight = 0, largeTok = 0;
+  const busy = (b) => {
+    inflight += b ? 1 : -1;
+    if (b ? inflight === 1 : inflight === 0) { ctx.setBusy(b); onRun(b); }
+  };
+  const mine = () => ctx.alive && host.isConnected;
+  // Focus that sat on something this pane replaces (the Stop button) is handed to the successor, not dropped to <body>.
+  const focusLost = () => { const a = document.activeElement; return !a || a === document.body || host.contains(a); };
+  const settle = (el) => {
+    if (!el) return;
+    if (!el.hasAttribute('tabindex') && !/^(BUTTON|A|INPUT)$/.test(el.tagName)) el.setAttribute('tabindex', '-1');
+    el.focus({ preventScroll: true });
+  };
+
+  function paint() {
+    const r = S.res && S.res.scanId === scanId ? S.res : null;
+    if (r) return showResults(r);
+    const why = S.run && S.run.scanId === scanId ? S.run.why : null;
+    return why ? showStatus(why) : run();
+  }
+
+  function showStatus(why) {
+    const regain = focusLost();
+    const stale = why === 'stale';
+    const btn = h('button', { class: 'btn primary', type: 'button', onClick: stale ? onRescan : run }, stale ? t('Analisar de novo') : t('Analisar categorias'));
+    mount(host, h('div', { class: 'fl-run enter' }, h('p', { class: 'sub', role: 'status' }, stale ? tr(STALE_MSG) : t('Análise interrompida.')), btn));
+    if (regain) settle(btn);
+  }
+
+  function showResults(r) {
+    const regain = focusLost();
+    const note = h('div', { class: 'fl-note', role: 'status' });
+    const body = h('div', { class: 'fl-res-body' });
+    const paintBody = () => mount(body, resultsBody(ctx, S.res, { open: onOpen, rescan: run }));
+    // Only the large-file tile depends on the size: a new size re-filters the stored tree, nothing else is redone.
+    async function rerunLarge(mb) {
+      const tok = ++largeTok;
+      mount(note, t('Atualizando arquivos grandes…'));
+      busy(true);
+      try {
+        const res = await api.lensLarge(mb);
+        if (tok !== largeTok || !mine() || !S.res || S.res.scanId !== scanId) return;
+        const failed = new Set(S.res.failed || []);
+        failed.delete('large');
+        S.res = { ...S.res, large: res, minMb: mb, failed };
+        S.lsel = new Set();
+        mount(note);
+        paintBody();
+      } catch (e) {
+        if (tok !== largeTok || !mine()) return;
+        if (isStale(e)) mount(note, h('span', null, tr(STALE_MSG)), ' ', h('button', { class: 'btn sm', type: 'button', onClick: onRescan }, t('Analisar de novo')));
+        else mount(note);
+      } finally { busy(false); }
+    }
+    paintBody();
+    mount(host, h('section', { class: 'fl-results enter', 'aria-label': t('Resultados') },
+      h('div', { class: 'fl-bar fl-size-bar' }, h('span', { class: 'fl-lab' }, t('Arquivos grandes a partir de')), sizeChooser({ onCommit: rerunLarge })),
+      note, body));
+    if (regain) settle(host.querySelector('.fl-title'));
+  }
+
+  async function run() {
+    const mb = largeMb();
+    const steps = [
+      { k: 'large', task: 'large', label: t('Arquivos grandes e antigos'), run: () => api.lensLarge(mb) },
+      home && { k: 'dl', task: 'downloads', label: t('Downloads'), run: () => api.lensDownloads() },
+      { k: 'dups', task: 'duplicates', label: t('Duplicados'), run: () => api.lensDuplicates() },
+      { k: 'sim', task: 'similar', label: t('Imagens parecidas'), run: () => api.lensSimilar() },
+      home && { k: 'icloud', task: 'icloud', label: t('Baixados do iCloud'), run: () => api.cloudScan() },
+    ].filter(Boolean);
+    let cancelled = false, stale = false;
+    S.run = null;
+    const ticker = h('div', { class: 'ticker' });
+    const rows = new Map(steps.map((x) => [x.k, h('li', { class: 'fl-step', dataset: { st: 'wait' } }, h('span', { class: 'fl-step-ic' }), h('span', { class: 'fl-step-nm' }, x.label), h('span', { class: 'fl-step-sum' }))]));
+    const mark = (k, state, text = '') => {
+      const li = rows.get(k);
+      li.dataset.st = state;
+      mount(li.firstChild, state === 'run' ? h('i', { class: 'spin' }) : state === 'done' ? icon('check', 14) : state === 'skip' ? icon('dash', 14) : null);
+      li.lastChild.textContent = text;
+    };
+    const stop = h('button', { class: 'btn', type: 'button', onClick: () => {
+      if (cancelled) return;
+      cancelled = true; stop.setAttribute('aria-disabled', 'true'); stop.textContent = t('Parando');
+      api.cancel().catch(() => {});
+    } }, t('Parar'));
+    mount(host, h('div', { class: 'fl-run enter' }, h('h2', { class: 'fl-title' }, t('Analisando…')), h('p', { class: 'sub' }, locLabel(locName)),
+      h('ul', { class: 'fl-steps', 'aria-live': 'polite' }, [...rows.values()]), ticker, stop));
+    play('start');
+    busy(true);
+    let current = '';
+    ctx.onProgress((p) => { if (p.task === current) ticker.textContent = p.path || ''; });
+    const out = {}, failed = new Set(); // failed: steps that threw, so their empty result is not read as "nothing found"
+    let okSteps = 0;
+    for (const step of steps) {
+      if (cancelled) break;
+      current = step.task;
+      ticker.textContent = '';
+      mark(step.k, 'run');
+      try {
+        const r = await step.run();
+        if (cancelled) break;
+        out[step.k] = r;
+        okSteps++;
+        mark(step.k, 'done', plural(countItems(r), 'item', 'itens'));
+      } catch (e) {
+        if (cancelled) break;
+        if (isStale(e)) { stale = true; break; } // every later step would refuse the same tree
+        out[step.k] = { groups: [], total: 0, needsFda: false };
+        failed.add(step.k);
+        mark(step.k, 'skip', t('não concluído'));
+      }
+    }
+    const regain = focusLost();
+    busy(false);
+    if (!mine()) return;
+    if (cancelled || stale) {
+      S.run = { scanId, why: cancelled ? 'cancelled' : 'stale' };
+      return showStatus(S.run.why);
+    }
+    const empty = { groups: [], total: 0, needsFda: false };
+    S.res = { large: out.large || empty, dl: out.dl || (home ? empty : null), dups: out.dups || empty, sim: out.sim || empty, icloud: out.icloud || (home ? empty : null),
+      loc: 0, locName, minMb: mb, full: true, embedded: true, scanId, largeRef: null, ownsStore: false, failed, steps: steps.length };
+    S.lsel = new Set(); S.sel = new Set(); S.csel = new Set(); S.open = new Set(); S.autoOpened = false; S.limits = new Map(); S.thumbs = new Map();
+    S.optimize = undefined; // asked again the next time the iCloud category is opened
+    S.removed = false;
+    play(okSteps ? 'found' : 'error');
+    showResults(S.res);
+    if (regain) settle(host.querySelector('.fl-title'));
+  }
+
+  paint();
+}
+
+// The full-screen part of the categories on the Disk Map page: manager, removal and done screen. `back(cat)` returns to
+// the page; `cat` is the category that was open, so focus can return to its tile.
+export function catsScreen(ctx, { back }) {
+  const F = store.files;
+  let st = null;
+  const leave = () => { F.phase = 'idle'; back(S.cat); };
+  function ensureStage() {
+    if (!st) { st = stage('files', 'folder', 260); mount(ctx.root, st.el); }
+    ctx.reserveDock(true);
+    st.busy(false);
+  }
+  const rv = reviewer(ctx, {
+    render,
+    stage: () => { ensureStage(); return st; },
+    freshStage: () => { st = null; ensureStage(); return st; },
+    dropStage: () => { st = null; },
+    back: leave,
+    more: () => { F.phase = 'review'; render(); },
+    finish: leave,
+  });
+  ctx.onCleanup(rv.teardown);
+  function render() { return keepPhaseFocus(ctx.root, paint); }
+  function paint() {
+    rv.teardown();
+    ctx.onBack(null);
+    if (!S.res) return leave();
+    if (F.phase === 'done') { ensureStage(); return rv.renderDone(); }
+    F.phase = 'review';
+    return rv.renderManager();
+  }
   render();
 }

@@ -13,6 +13,7 @@ import { createReview, openMenu } from './review.js';
 import { lensQuickLook, quickLookRow } from '../quicklook.js';
 import { createSun } from './lens-sun.js';
 import { distributionView } from './dist.js';
+import * as files from './files.js';
 
 // How many bubbles the map shows at most; the rest becomes "Other items". In small areas the map shows fewer.
 const TOP_MAX = 13, TOP_MIN = 6, TOP_TRY = [13, 12, 11, 10, 9, 8, 7, 6];
@@ -20,13 +21,14 @@ const GAP = 10, PAD = 8, R_MIN = 46, R_MAX = 120, F_GOOD = 0.66;
 const LIST_CHUNK = 250;
 
 // Session state: survives module switch (the map stays in the backend until the next scan).
-const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun', dist: null };
+const S = { phase: 'idle', roots: null, rootIdx: 0, root: null, vol: null, cache: new Map(), sel: new Set(), hist: [], pos: -1, cur: null, expanded: false, listLimit: LIST_CHUNK, review: null, moved: 0, hasMap: false, icons: new Map(), kids: new Map(), view: 'sun', dist: null, scanId: 0, cats: true, stale: false };
 
 // The views of the map, in toggle order. A new view = one entry here + its draw function in `drawView`.
-const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', label: () => t('Bolhas') }, { value: 'dist', label: () => t('Distribuição') }];
-// The distribution comes from the same scan; without it (nothing measured) the option is not offered.
+const VIEWS = [{ value: 'sun', label: () => t('Anel') }, { value: 'bubbles', label: () => t('Bolhas') }, { value: 'dist', label: () => t('Distribuição') }, { value: 'cats', label: () => t('Categorias') }];
+// The distribution comes from the same scan; without it (nothing measured) the option is not offered. The Files
+// categories (also worked out from that scan) are offered only for locations that have them.
 const hasDist = () => !!(S.dist && S.dist.files > 0);
-const viewsNow = () => VIEWS.filter((v) => v.value !== 'dist' || hasDist());
+const viewsNow = () => VIEWS.filter((v) => (v.value !== 'dist' || hasDist()) && (v.value !== 'cats' || S.cats));
 
 const reducedMotion = () => window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -138,7 +140,9 @@ export function enter(ctx) {
   let st = null, cancelled = false, navToken = 0;
   let rows = new Map(), bubs = new Map(), cbs = new Map(), restIds = new Set(), sun = null;
   let selLabel = null, reviewBtn = null, menuBtn = null, distOff = [];
+  let catsBusy = false, viewSeg = null, restartBtn = null;
   let shell = null, layoutInfo = null;
+  if (S.phase === 'cats') S.phase = S.cur ? 'map' : 'idle'; // left in the middle of the category manager
   if (!['map', 'review', 'done'].includes(S.phase) || (S.phase === 'map' && !S.cur) || (S.phase === 'review' && !S.review)) S.phase = 'idle';
 
   const node = (id) => S.cache.get(id);
@@ -147,6 +151,7 @@ export function enter(ctx) {
     ctx.onBack(null);
     if (S.phase === 'map' && S.cur) return renderMap('first');
     dropShell();
+    if (S.phase === 'cats') return files.catsScreen(ctx, { back: catsBack });
     if (S.phase === 'review' && S.review) return renderReview();
     ctx.reserveDock(true);
     if (!st) { st = stage('lens', 'lens', 260); mount(ctx.root, st.el); }
@@ -156,9 +161,17 @@ export function enter(ctx) {
     return renderIdle();
   }
 
+  // Back from the category manager: the Categories view again, with focus on the tile that was open.
+  function catsBack(cat) {
+    S.phase = 'map'; S.view = 'cats'; S.stale = files.treeChanged();
+    render();
+    const el = ctx.root.querySelector(`[data-fk="tile:${cat}"]`) || ctx.root.querySelector('.cats-host [data-fk^="tile:"]') || ctx.root.querySelector('.cats-host .fl-title');
+    if (el) { if (!el.hasAttribute('tabindex') && el.tagName !== 'BUTTON') el.setAttribute('tabindex', '-1'); el.focus({ preventScroll: true }); }
+  }
+
   function dropShell() {
     if (shell && shell.ro) shell.ro.disconnect();
-    shell = null; layoutInfo = null;
+    shell = null; layoutInfo = null; viewSeg = null; restartBtn = null; catsBusy = false;
     dropSun(); dropDist();
   }
   function dropDist() { distOff.splice(0).forEach((f) => f()); }
@@ -229,14 +242,16 @@ export function enter(ctx) {
         const usedPct = pct(r.used, r.total);
         return h('button', { class: 'lens-root', type: 'button', role: 'radio', dataset: { fk: 'root:' + r.index }, 'aria-checked': String(r.index === S.rootIdx), onClick: () => { S.rootIdx = r.index; keepFocus(ctx.root, drawRoots); } },
           h('span', { class: 'lr-ic' }, icon(r.isVolume ? 'disk' : 'folder', 18)),
-          h('span', { class: 'lr-main' }, h('b', null, rootTitle(r)), h('small', null, r.total ? t('{used} de {total} usados', { used: fmtBytes(r.used), total: fmtBytes(r.total) }) : r.path)),
+          h('span', { class: 'lr-main' }, h('b', null, rootTitle(r)), h('small', null, r.total ? t('{used} de {total} usados', { used: fmtBytes(r.used), total: fmtBytes(r.total) }) : r.path),
+            r.categories === false ? h('small', { class: 'lr-note' }, t('Só o mapa: este disco não tem categorias de arquivos.')) : null),
           h('span', { class: 'lr-bar' }, h('i', { style: `width:${usedPct}%` })));
       }));
     };
     drawRoots();
     st.show(h('h1', { class: 'h1' }, t('Mapa do Disco')),
-      h('p', { class: 'sub' }, t('Veja o que ocupa espaço no Mac em anel, bolhas ou distribuição de tamanhos e escolha o que mover para o Lixo.')),
+      h('p', { class: 'sub' }, t('Veja o que ocupa espaço no Mac em anel, bolhas ou distribuição de tamanhos, encontre duplicados, imagens parecidas e arquivos grandes, e escolha o que mover para o Lixo.')),
       h('p', { class: 'lens-lead' }, t('Analisar')), pick,
+      h('div', { class: 'lens-size' }, h('label', { class: 'fl-lab' }, t('Arquivos grandes a partir de')), files.sizeChooser()),
       S.cur && S.phase === 'idle' && S.hasMap ? h('div', { class: 'row-actions', style: 'margin-top:18px' }, h('button', { class: 'btn sm', type: 'button', onClick: () => { S.phase = 'map'; render(); } }, t('Voltar ao mapa'))) : null);
     ctx.setDock({ label: t('Analisar'), mod: 'lens', disabled: !S.roots, onClick: scan });
     if (!S.roots) {
@@ -251,6 +266,8 @@ export function enter(ctx) {
     S.phase = 'scanning';
     S.hasMap = false;
     S.dist = null; // belongs to the scan that is about to replace the tree
+    S.stale = false;
+    files.resetCats(); // the categories belong to the tree that is about to be replaced
     play('start');
     ctx.setBusy(true);
     st.busy(true);
@@ -265,6 +282,7 @@ export function enter(ctx) {
       if (!cancelled) {
         const root = S.roots[S.rootIdx];
         S.root = r.root; S.vol = { total: r.volumeTotal, used: r.volumeUsed, name: root.name, isVolume: !!root.isVolume };
+        S.scanId++; files.resetCats(); S.cats = r.categories !== false;
         S.cache = new Map([[r.root.id, r.root]]); S.kids = new Map(); S.dist = null; S.sel = new Set(); S.hist = []; S.pos = -1; S.cur = null; S.icons = new Map();
         ok = true;
       }
@@ -275,12 +293,21 @@ export function enter(ctx) {
       const [loaded, dist] = await Promise.all([load(S.root.id, true), api.lensDistribution().catch(() => null)]);
       if (!ctx.alive) return;
       S.dist = dist;
-      if (S.view === 'dist' && !hasDist()) S.view = 'sun';
+      if ((S.view === 'dist' && !hasDist()) || (S.view === 'cats' && !S.cats)) S.view = 'sun';
       S.phase = loaded ? 'map' : 'idle';
       S.hasMap = loaded;
       if (loaded) play('found');
     } else S.phase = 'idle';
     render();
+  }
+
+  // Scans again from the map (the "map changed" notice, a stale category analysis): back to the scanning screen.
+  function rescan() {
+    if (catsBusy) return;
+    dropShell();
+    ctx.reserveDock(true);
+    if (!st || !st.el.isConnected) { st = stage('lens', 'lens', 260); mount(ctx.root, st.el); }
+    scan();
   }
 
   // ---------- navigation ----------
@@ -553,9 +580,10 @@ export function enter(ctx) {
   // Draws the chosen view of the current folder. The bubble layer and the ring host share the enter/leave classes.
   function drawMap(dir) {
     for (const l of [shell.layer, shell.sunHost]) { l.classList.remove('leave-in', 'leave-out', 'enter-in', 'enter-out', 'still'); l.style.transformOrigin = ''; }
-    const isSun = S.view === 'sun', isDist = S.view === 'dist';
-    shell.body.classList.toggle('dist', isDist);
-    shell.mapEl.hidden = isDist; shell.distHost.hidden = !isDist;
+    const isSun = S.view === 'sun', isDist = S.view === 'dist', isCats = S.view === 'cats';
+    shell.body.classList.toggle('dist', isDist); shell.body.classList.toggle('cats', isCats); shell.el.classList.toggle('cats', isCats);
+    shell.mapEl.hidden = isDist || isCats; shell.distHost.hidden = !isDist; shell.catsHost.hidden = !isCats;
+    if (isCats) { dropSun(); dropDist(); drawCats(); return; }
     if (isDist) { dropSun(); drawDist(); return; }
     dropDist();
     shell.layer.hidden = isSun; shell.sunHost.hidden = !isSun;
@@ -571,6 +599,24 @@ export function enter(ctx) {
     if (shell.distHost.firstChild) return;
     shell.empty.hidden = true;
     mount(shell.distHost, distributionView({ dist: S.dist, onCleanup: (f) => distOff.push(f) }));
+  }
+
+  // The categories are worked out from this scan's stored tree; built once per visit to the view.
+  function drawCats() {
+    if (shell.catsHost.firstChild) return;
+    shell.empty.hidden = true;
+    files.catsPane(ctx, {
+      host: shell.catsHost, scanId: S.scanId, home: !S.vol.isVolume, locName: volName(),
+      onOpen: (cat) => { S.phase = 'cats'; files.openCat(cat); render(); },
+      onRescan: rescan, onRun: setCatsBusy,
+    });
+  }
+  // While the analysis runs the view cannot change under it (aria-disabled keeps focus where it is).
+  function setCatsBusy(b) {
+    catsBusy = b;
+    const mark = (x) => { if (b) x.setAttribute('aria-disabled', 'true'); else x.removeAttribute('aria-disabled'); };
+    if (viewSeg) viewSeg.querySelectorAll('button').forEach(mark);
+    if (restartBtn) mark(restartBtn);
   }
 
   function drawSun(dir) {
@@ -643,14 +689,17 @@ export function enter(ctx) {
     const empty = h('div', { class: 'map-empty', hidden: true }, t('Nada para mostrar aqui.'));
     const mapEl = h('div', { class: 'lens-map' }, layer, sunHost, empty);
     const distHost = h('div', { class: 'dist-host', hidden: true });
+    const catsHost = h('div', { class: 'cats-host', role: 'region', 'aria-label': t('Categorias'), dataset: { mod: 'files' }, hidden: true });
     // Bubbles only: in the ring the first click already drills, so a second click would land here and go up.
     mapEl.addEventListener('dblclick', (e) => { if (e.target === mapEl && S.view === 'bubbles') goUp(); });
 
     const backBtn = h('button', { class: 'nav-arrow', type: 'button', 'aria-label': t('Voltar'), title: t('Voltar') + ' (⌘[)', onClick: goBack }, icon('back', 16));
     const fwdBtn = h('button', { class: 'nav-arrow fwd', type: 'button', 'aria-label': t('Avançar'), title: t('Avançar') + ' (⌘])', onClick: goFwd }, icon('back', 16));
     const crumbs = h('nav', { class: 'crumbs', 'aria-label': t('Caminho') });
-    const viewSeg = segmented(viewsNow().map((v) => ({ value: v.value, label: v.label() })), S.view, (v) => { S.view = v; if (shell && S.cur) { shell.distHost.replaceChildren(); drawMap('in'); drawList(); } }, t('Visualização do mapa'));
+    restartBtn = h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (catsBusy) return; if (await confirmRestart('lens')) { S.phase = 'idle'; S.hasMap = true; st = null; render(); } } }, icon('back', 14), t('Recomeçar'));
+    viewSeg = segmented(viewsNow().map((v) => ({ value: v.value, label: v.label() })), S.view, (v) => { S.view = v; if (shell && S.cur) { shell.distHost.replaceChildren(); shell.catsHost.replaceChildren(); drawMap('in'); drawList(); } }, t('Visualização do mapa'));
     viewSeg.classList.add('lens-views');
+    viewSeg.addEventListener('click', (e) => { if (catsBusy) { e.stopPropagation(); e.preventDefault(); } }, true);
     const nav = h('div', { class: 'lens-nav' }, backBtn, fwdBtn, crumbs, viewSeg);
 
     selLabel = h('div', { class: 'lens-sel', 'aria-live': 'polite' });
@@ -658,27 +707,28 @@ export function enter(ctx) {
 
     const body = h('div', { class: 'lens-body' },
       h('aside', { class: 'lens-left' }, volCard, listCard),
-      h('div', { class: 'lens-right' }, nav, mapEl, distHost));
+      h('div', { class: 'lens-right' }, nav, mapEl, distHost, catsHost));
     const el = h('section', { class: 'lens', dataset: { mod: 'lens' }, 'aria-label': t('Mapa do Disco'), tabindex: '-1' },
-      h('div', { class: 'lens-top' }, h('button', { class: 'btn sm ghost', type: 'button', onClick: async () => { if (await confirmRestart('lens')) { S.phase = 'idle'; S.hasMap = true; st = null; render(); } } }, icon('back', 14), t('Recomeçar'))),
+      h('div', { class: 'lens-top' }, restartBtn,
+        h('div', { class: 'lens-stale', role: 'status' }, S.stale ? [h('span', null, t('O mapa mudou: analise de novo para ver o resultado.')), h('button', { class: 'btn sm', type: 'button', onClick: rescan }, t('Analisar de novo'))] : null)),
       body,
       h('div', { class: 'lens-foot' }, selLabel, reviewBtn));
     el.addEventListener('keydown', (e) => {
       const tg = e.target;
-      if (tg instanceof HTMLInputElement || tg instanceof HTMLTextAreaElement || S.view === 'dist') return;
+      if (tg instanceof HTMLInputElement || tg instanceof HTMLTextAreaElement || S.view === 'dist' || S.view === 'cats') return;
       if (e.key === 'Backspace' || (e.metaKey && e.key === 'ArrowUp')) { e.preventDefault(); goUp(); }
       else if (e.key === 'Escape' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.defaultPrevented) { e.preventDefault(); goUp(); }
       else if (e.metaKey && e.key === '[') { e.preventDefault(); goBack(); }
       else if (e.metaKey && e.key === ']') { e.preventDefault(); goFwd(); }
     });
     el.addEventListener('click', (e) => { if (e.target.closest('button, [role="button"], .ln-row, .cb, a, input')) return; el.focus({ preventScroll: true }); });
-    shell = { el, body, layer, sunHost, mapEl, distHost, empty, listEl, headIc, headT, crumbs, backBtn, fwdBtn, size: [0, 0], ro: null };
+    shell = { el, body, layer, sunHost, mapEl, distHost, catsHost, empty, listEl, headIc, headT, crumbs, backBtn, fwdBtn, size: [0, 0], ro: null };
     mount(ctx.root, el);
 
     // The drawing depends on the map size: redraws (without animation) when the window changes.
     let raf = 0;
     shell.ro = new ResizeObserver(() => {
-      if (S.view === 'dist') return; // the charts follow their own width
+      if (S.view === 'dist' || S.view === 'cats') return; // the charts and the categories follow their own width
       const w = mapEl.clientWidth, hh = mapEl.clientHeight;
       if (Math.abs(w - shell.size[0]) < 2 && Math.abs(hh - shell.size[1]) < 2) return;
       cancelAnimationFrame(raf);
@@ -755,7 +805,7 @@ export function enter(ctx) {
     S.moved = res.handled; S.failed = res.failures.length; S.permanent = permanent; S.phase = 'done'; S.review = null; S.sel = new Set();
     // The map only goes away when something was actually removed; otherwise it is still accurate.
     S.changed = res.okIds.size > 0;
-    if (S.changed) { S.hasMap = false; S.cur = null; }
+    if (S.changed) { S.hasMap = false; S.cur = null; files.resetCats(); }
     // A bare Stop already sounded 'stop': no 'error' on top, and the items the user chose to leave are not failures.
     const real = realFailures(res.failures);
     if (res.handled) play('clean'); else if (!sd.stopped() || real.length) play('error');

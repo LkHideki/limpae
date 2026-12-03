@@ -98,6 +98,11 @@ export const api = {
   lensScan: (root) => call('lens_scan', { root }),
   lensChildren: (nodeId) => call('lens_children', { nodeId }),
   lensDistribution: () => call('lens_distribution'),
+  // The Files categories worked out from the stored Disk Map tree (no new walk).
+  lensLarge: (minMb) => call('lens_large', { minMb }),
+  lensDuplicates: () => call('lens_duplicates'),
+  lensSimilar: () => call('lens_similar'),
+  lensDownloads: () => call('lens_downloads'),
   lensReview: (nodeIds) => call('lens_select_review', { nodeIds }),
   cloudScan: () => call('cloud_scan'),
   cloudEvict: (ids) => call('cloud_evict', { ids }),

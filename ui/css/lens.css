@@ -280,3 +280,17 @@
 .lens-body.dist .lens-left, .lens-body.dist .nav-arrow, .lens-body.dist .crumbs { display: none; }
 .dist-host { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .dist-host[hidden] { display: none; }
+
+/* The Files categories (files.js) as a view: same one-column layout as the distribution. */
+.lens-body.cats { grid-template-columns: minmax(0, 1fr); }
+.lens-body.cats .lens-left, .lens-body.cats .nav-arrow, .lens-body.cats .crumbs { display: none; }
+.lens.cats .lens-foot { display: none; }
+.cats-host { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: auto; }
+.cats-host[hidden] { display: none; }
+/* "The map changed" notice after a removal from the categories. */
+.lens-stale { display: flex; align-items: center; gap: 10px; margin-left: 12px; font-size: 13px; color: var(--text); }
+.lens-stale:empty { display: none; }
+.lens-top [aria-disabled="true"], .lens-views [aria-disabled="true"] { opacity: .5; cursor: default; }
+/* Landing: size of the "large files" category under the location cards. */
+.lens-size { margin-top: 18px; display: flex; flex-direction: column; gap: 8px; max-width: 400px; }
+.lr-main small.lr-note { white-space: normal; color: var(--text-2); margin-top: 2px; }

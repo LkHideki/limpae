@@ -12,7 +12,7 @@ export default {
   'Local para analisar': { en: 'Location to scan', id: 'Lokasi yang akan dipindai' },
   'Lendo os locais…': { en: 'Reading locations…', id: 'Membaca lokasi…' },
   '{used} de {total} usados': { en: '{used} of {total} used', id: '{used} dari {total} terpakai' },
-  'Veja o que ocupa espaço no Mac em anel, bolhas ou distribuição de tamanhos e escolha o que mover para o Lixo.': { en: 'See what takes up space on your Mac as a ring, bubbles or a size distribution and choose what to move to the Trash.', id: 'Lihat apa yang memakai ruang di Mac Anda dalam cincin, gelembung, atau distribusi ukuran dan pilih apa yang akan dipindahkan ke Tempat Sampah.' },
+  'Veja o que ocupa espaço no Mac em anel, bolhas ou distribuição de tamanhos, encontre duplicados, imagens parecidas e arquivos grandes, e escolha o que mover para o Lixo.': { en: 'See what takes up space on your Mac as a ring, bubbles or a size distribution, find duplicates, similar images and large files, and choose what to move to the Trash.', id: 'Lihat apa yang memakai ruang di Mac Anda dalam bentuk cincin, gelembung, atau distribusi ukuran, temukan duplikat, gambar mirip, dan file besar, lalu pilih apa yang dipindahkan ke Tempat Sampah.' },
   'Analisar': { en: 'Scan', id: 'Pindai' },
   'Voltar ao mapa': { en: 'Back to map', id: 'Kembali ke peta' },
   'Não foi possível ler os locais.': { en: 'Couldn’t read the locations.', id: 'Tidak dapat membaca lokasi.' },
@@ -77,4 +77,8 @@ export default {
   'Subir um nível': { en: 'Up one level', id: 'Naik satu tingkat' },
   '{pct} da pasta atual': { en: '{pct} of this folder', id: '{pct} dari folder ini' },
   'Pastas principais': { en: 'Main folders', id: 'Folder utama' },
+  'Analisar categorias': { en: 'Scan categories', id: 'Pindai kategori' },
+  'Análise interrompida.': { en: 'Scan stopped.', id: 'Pemindaian dihentikan.' },
+  'Só o mapa: este disco não tem categorias de arquivos.': { en: 'Map only: this disk has no file categories.', id: 'Hanya peta: disk ini tidak punya kategori file.' },
+  'Atualizando arquivos grandes…': { en: 'Updating large files…', id: 'Memperbarui file besar…' },
 };
